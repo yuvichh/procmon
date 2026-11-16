@@ -3,7 +3,7 @@ name = "procmon"
 version = "0.2.1"
 edition = "2024"
 description = "Memory, CPU, storage and device monitor"
-repository = "https://github.com/Yuvraj-cyborg/procmon"
+repository = "https://github.com/yuvichh/procmon"
 authors = ["Yuvraj <yuvrajbiswalofficial@gmail.com>"]
 
 # Everything below beyond gpui-kit is already compiled into gpui-kit; naming

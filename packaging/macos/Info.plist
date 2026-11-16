@@ -7,7 +7,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>Procmon</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.yuvraj-cyborg.procmon</string>
+	<string>io.github.yuvichh.procmon</string>
 	<key>CFBundleExecutable</key>
 	<string>Procmon</string>
 	<key>CFBundleIconFile</key>

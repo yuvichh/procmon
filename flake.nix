@@ -84,7 +84,7 @@
 
             meta = {
               description = "Memory, CPU, storage and device monitor";
-              homepage = "https://github.com/Yuvraj-cyborg/procmon";
+              homepage = "https://github.com/yuvichh/procmon";
               mainProgram = "procmon";
               platforms = lib.platforms.linux;
             };
