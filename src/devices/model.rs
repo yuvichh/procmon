@@ -70,10 +70,14 @@ pub struct Device {
 
 #[cfg_attr(
     not(target_os = "macos"),
-    allow(dead_code, reason = "only the macOS collector reports drivers so far")
+    allow(dead_code, reason = "driver kinds and states depend on the OS")
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverKind {
+    #[cfg(target_os = "linux")]
+    KernelModule,
+    #[cfg(windows)]
+    SystemDriver,
     /// Classic kernel extension loaded into the kernel.
     KernelExtension,
     /// User-space system extension (network, endpoint security, camera, …).
@@ -85,6 +89,10 @@ pub enum DriverKind {
 impl DriverKind {
     pub fn label(self) -> &'static str {
         match self {
+            #[cfg(target_os = "linux")]
+            DriverKind::KernelModule => "Kernel module",
+            #[cfg(windows)]
+            DriverKind::SystemDriver => "System driver",
             DriverKind::KernelExtension => "Kernel extension",
             DriverKind::SystemExtension => "System extension",
             DriverKind::DriverKit => "DriverKit",
@@ -94,7 +102,7 @@ impl DriverKind {
 
 #[cfg_attr(
     not(target_os = "macos"),
-    allow(dead_code, reason = "only the macOS collector reports drivers so far")
+    allow(dead_code, reason = "driver kinds and states depend on the OS")
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverState {

@@ -1,12 +1,13 @@
 //! Navigation and file actions over a finished scan.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::{Context, Window};
+use gpui_kit::{AppContext as _, Context, Window};
 
 use super::{ScanState, StoragePage};
 use crate::storage::{self, FileTree, NodeId};
@@ -21,6 +22,8 @@ pub(super) enum BrowseMode {
 }
 
 pub(super) struct Browse {
+    // Node IDs belong to a single scan, including after edits to its tree.
+    session: Rc<()>,
     pub tree: Arc<FileTree>,
     /// Folder shown in the treemap.
     pub current: NodeId,
@@ -35,6 +38,7 @@ impl Browse {
     pub fn new(tree: FileTree) -> Self {
         let largest = tree.largest_files(LARGEST_LIMIT);
         Self {
+            session: Rc::new(()),
             tree: Arc::new(tree),
             current: NodeId::ROOT,
             hovered: None,
@@ -109,10 +113,12 @@ impl StoragePage {
         let Some(path) = browse.tree.path_of(node) else {
             return;
         };
+        let session = browse.session.clone();
         let item = browse.tree.node(node);
         let (name, size) = (item.name.to_string(), item.size);
         let view = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |dialog, _, _| {
+            let session = session.clone();
             let (path, name, view) = (path.clone(), name.clone(), view.clone());
             dialog
                 .title(format!("Move “{name}” to the Trash?"))
@@ -127,19 +133,26 @@ impl StoragePage {
                         .show_cancel(true),
                 )
                 .on_ok(move |_, window, cx| {
-                    match storage::move_to_trash(&path) {
-                        Ok(()) => {
-                            view.update(cx, |this, cx| this.forget(node, cx)).ok();
-                            window.push_notification(
-                                Notification::success(format!("Moved {name} to the Trash.")),
-                                cx,
-                            );
-                        }
-                        Err(err) => window.push_notification(
-                            Notification::error(format!("Couldn't move {name} to the Trash: {err}")),
-                            cx,
-                        ),
-                    }
+                    let (path, name, session) = (path.clone(), name.clone(), session.clone());
+                    view.update(cx, |_, cx| {
+                        cx.spawn_in(window, async move |this, cx| {
+                            let result = cx.background_spawn(async move {
+                                storage::move_to_trash(&path)
+                            }).await;
+                            this.update_in(cx, |this, window, cx| {
+                                let note = match result {
+                                    Ok(()) => {
+                                        if this.browse_mut().is_some_and(|b| Rc::ptr_eq(&b.session, &session)) {
+                                            this.forget(node, cx);
+                                        }
+                                        Notification::success(format!("Moved {name} to the Trash."))
+                                    }
+                                    Err(e) => Notification::error(format!("Couldn't move {name} to the Trash: {e}")),
+                                };
+                                window.push_notification(note, cx);
+                            }).ok();
+                        }).detach();
+                    }).ok();
                     true
                 })
         });

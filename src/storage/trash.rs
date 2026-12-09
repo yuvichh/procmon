@@ -15,8 +15,8 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn move_to_trash(_path: &Path) -> Result<(), String> {
-    Err("moving to the Trash is only supported on macOS so far".into())
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

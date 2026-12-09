@@ -5,10 +5,35 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(unix)]
+pub struct ProcessProbe;
+
+#[cfg(unix)]
+impl ProcessProbe {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn task_counters(&self, pid: crate::units::Pid) -> Option<TaskCounters> {
+        task_counters(pid)
+    }
+    pub fn threads(&mut self, pid: crate::units::Pid, hint: u32) -> Option<Vec<ThreadSample>> {
+        threads(pid, hint)
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
-mod fallback;
-#[cfg(not(target_os = "macos"))]
-pub use fallback::*;
+pub fn memory_breakdown() -> Option<crate::system::snapshot::MemoryBreakdown> {
+    None
+}
 
 use crate::units::{Bytes, Ratio, ThreadId};
 
@@ -30,10 +55,7 @@ pub const THREAD_SLACK: u32 = 16;
 
 #[cfg_attr(
     not(target_os = "macos"),
-    allow(
-        dead_code,
-        reason = "only the macOS probe reports thread states so far"
-    )
+    allow(dead_code, reason = "some thread states have no native equivalent")
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ThreadRunState {
@@ -65,4 +87,6 @@ pub struct ThreadSample {
     pub state: ThreadRunState,
     /// Share of one core this thread used recently.
     pub cpu: Ratio,
+    /// Cumulative CPU time on systems that report ticks instead of a recent load.
+    pub cpu_seconds: Option<f64>,
 }

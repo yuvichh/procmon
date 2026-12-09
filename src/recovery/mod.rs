@@ -9,6 +9,8 @@ mod export;
 mod filesystems;
 mod found;
 mod media;
+mod media_preview;
+pub use media_preview::{can_play, play};
 mod photo;
 mod preview;
 mod reader;

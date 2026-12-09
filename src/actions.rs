@@ -7,6 +7,7 @@ gpui_kit::actions!(
     [
         Quit,
         CloseWindow,
+        ShowOverview,
         ShowMemory,
         ShowActivity,
         ShowStorage,
@@ -20,9 +21,26 @@ gpui_kit::actions!(
 );
 
 pub fn init(cx: &mut App) {
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-1", ShowMemory, None),
+        KeyBinding::new("ctrl-2", ShowActivity, None),
+        KeyBinding::new("ctrl-3", ShowStorage, None),
+        KeyBinding::new("ctrl-4", ShowDevices, None),
+        KeyBinding::new("ctrl-5", ShowGraphics, None),
+        KeyBinding::new("ctrl-6", ShowRecovery, None),
+        KeyBinding::new("ctrl-7", ShowOverview, None),
+        KeyBinding::new("ctrl-f", FocusSearch, None),
+        KeyBinding::new("ctrl-r", Refresh, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-\\", ToggleSidebar, None),
+    ]);
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-7", ShowOverview, None),
         KeyBinding::new("cmd-1", ShowMemory, None),
         KeyBinding::new("cmd-2", ShowActivity, None),
         KeyBinding::new("cmd-3", ShowStorage, None),
@@ -48,6 +66,7 @@ pub fn init(cx: &mut App) {
             MenuItem::action("Quit Procmon", Quit),
         ]),
         Menu::new("View").items([
+            MenuItem::action("Overview", ShowOverview),
             MenuItem::action("Memory", ShowMemory),
             MenuItem::action("Activity", ShowActivity),
             MenuItem::action("Storage", ShowStorage),

@@ -46,6 +46,15 @@ impl DevicesPage {
         }
     }
 
+    pub(super) fn connected(&self) -> Option<usize> {
+        self.inventory.as_ref().map(|i| {
+            i.devices
+                .iter()
+                .filter(|d| d.status == DeviceStatus::Connected)
+                .count()
+        })
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.loading {
             return;
@@ -89,8 +98,13 @@ impl DevicesPage {
                     .gap_y_3()
                     .child(Stat::new("Connected devices", connected.to_string()))
                     .child(
-                        Stat::new("Drivers running", running.to_string())
-                            .hint(format!("{third_party} third-party")),
+                        Stat::new("Drivers running", running.to_string()).map(|stat| {
+                            if cfg!(target_os = "macos") {
+                                stat.hint(format!("{third_party} third-party"))
+                            } else {
+                                stat
+                            }
+                        }),
                     )
                     .child(
                         Stat::new("Problems", problems.to_string()).dot(if problems == 0 {
@@ -206,7 +220,7 @@ impl DevicesPage {
         let mut drivers: Vec<&Driver> = inventory
             .drivers
             .iter()
-            .filter(|d| show_apple || d.is_third_party())
+            .filter(|d| !cfg!(target_os = "macos") || show_apple || d.is_third_party())
             .collect();
         drivers.sort_by(|a, b| {
             (a.state.is_healthy(), !a.is_third_party(), a.display_name()).cmp(&(
@@ -218,23 +232,25 @@ impl DevicesPage {
         let muted = cx.theme().muted_foreground;
         Card::new()
             .title("Drivers & extensions")
-            .trailing(
-                Switch::new("show-apple-drivers")
-                    .label("Include Apple")
-                    .checked(show_apple)
-                    .small()
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.show_apple_drivers = *checked;
-                        cx.notify();
-                    })),
-            )
+            .when(cfg!(target_os = "macos"), |card| {
+                card.trailing(
+                    Switch::new("show-apple-drivers")
+                        .label("Include Apple")
+                        .checked(show_apple)
+                        .small()
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.show_apple_drivers = *checked;
+                            cx.notify();
+                        })),
+                )
+            })
             .map(|card| {
                 if drivers.is_empty() {
                     card.child(
                         div()
                             .text_sm()
                             .text_color(muted)
-                            .child("No third-party drivers are loaded."),
+                            .child("No matching drivers were reported."),
                     )
                 } else {
                     card.child(

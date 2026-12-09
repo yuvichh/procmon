@@ -1064,5 +1064,19 @@ fn thumbnails_are_bgra_and_small() {
     // The top-right corner is red with no blue; in BGRA order red comes third.
     let corner = preview.image.get_pixel(preview.image.width() - 1, 0).0;
     assert!(corner[2] > 200 && corner[0] < 100, "{corner:?}");
-    assert!(!super::has_preview(Some(Format::Heic)));
+    assert!(!super::has_preview(Some(Format::Zip)));
+}
+
+#[test]
+fn video_thumbnail_uses_an_installed_decoder() {
+    if !super::has_preview(Some(Format::Mp4)) {
+        return;
+    }
+    let mut disk = DiskLayout::default();
+    disk.place(MP4);
+    let scan = RecoveryScan::new(Arc::new(MemorySource(disk.bytes)));
+    scan.run().unwrap();
+    let file = scan.collect().remove(0);
+    let preview = super::thumbnail(&file, scan.source().as_ref(), 120).unwrap();
+    assert!(preview.image.width() <= 120 && preview.image.height() <= 120);
 }

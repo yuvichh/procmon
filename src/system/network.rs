@@ -28,7 +28,7 @@ pub struct NetworkTotals {
 
 #[derive(Default)]
 pub struct NetworkProbe {
-    previous: HashMap<Pid, NetworkTotals>,
+    previous: HashMap<(Pid, String), NetworkTotals>,
     previous_at: Option<Instant>,
 }
 
@@ -39,33 +39,22 @@ impl NetworkProbe {
         let Some(totals) = read_totals() else {
             return HashMap::new();
         };
-        let rates = match self.previous_at {
-            Some(before) => {
-                let elapsed = now.duration_since(before);
-                totals
-                    .iter()
-                    .filter_map(|(pid, now)| {
-                        let prev = self.previous.get(pid)?;
-                        let bytes = |p: u64, c: u64| {
-                            Throughput(Bytes(Rate::between(p, c, elapsed).per_sec() as u64))
-                        };
-                        Some((
-                            *pid,
-                            NetworkRates {
-                                received: bytes(prev.bytes_in, now.bytes_in),
-                                sent: bytes(prev.bytes_out, now.bytes_out),
-                                packets: Rate::between(
-                                    prev.packets_in + prev.packets_out,
-                                    now.packets_in + now.packets_out,
-                                    elapsed,
-                                ),
-                            },
-                        ))
-                    })
-                    .collect()
+        let mut rates: HashMap<Pid, NetworkRates> = HashMap::new();
+        if let Some(before) = self.previous_at {
+            let elapsed = now.duration_since(before);
+            for (key, counters) in &totals {
+                let Some(prev) = self.previous.get(key) else {
+                    continue;
+                };
+                let bytes = |a, b| Bytes(Rate::between(a, b, elapsed).per_sec() as u64);
+                let rate = rates.entry(key.0).or_default();
+                rate.received.0 += bytes(prev.bytes_in, counters.bytes_in);
+                rate.sent.0 += bytes(prev.bytes_out, counters.bytes_out);
+                rate.packets = rate.packets
+                    + Rate::between(prev.packets_in, counters.packets_in, elapsed)
+                    + Rate::between(prev.packets_out, counters.packets_out, elapsed);
             }
-            None => HashMap::new(),
-        };
+        }
         self.previous = totals;
         self.previous_at = Some(now);
         rates
@@ -73,21 +62,68 @@ impl NetworkProbe {
 }
 
 #[cfg(target_os = "macos")]
-fn read_totals() -> Option<HashMap<Pid, NetworkTotals>> {
+fn read_totals() -> Option<HashMap<(Pid, String), NetworkTotals>> {
     let output = std::process::Command::new("/usr/bin/nettop")
         .args(["-P", "-L", "1", "-x", "-n"])
         .args(["-J", "bytes_in,bytes_out,packets_in,packets_out"])
         .output()
         .ok()?;
+    output.status.success().then(|| {
+        parse_nettop_csv(&String::from_utf8_lossy(&output.stdout))
+            .into_iter()
+            .map(|(pid, total)| ((pid, String::new()), total))
+            .collect()
+    })
+}
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::read_totals;
+
+#[cfg(target_os = "linux")]
+fn read_totals() -> Option<HashMap<(Pid, String), NetworkTotals>> {
+    let output = ["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"]
+        .iter()
+        .find_map(|path| {
+            std::process::Command::new(path)
+                .args(["-HOnteip", "state", "established"])
+                .output()
+                .ok()
+        })?;
     output
         .status
         .success()
-        .then(|| parse_nettop_csv(&String::from_utf8_lossy(&output.stdout)))
+        .then(|| parse_ss(&String::from_utf8_lossy(&output.stdout)))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn read_totals() -> Option<HashMap<Pid, NetworkTotals>> {
-    None
+#[cfg(any(target_os = "linux", test))]
+fn parse_ss(text: &str) -> HashMap<(Pid, String), NetworkTotals> {
+    let mut totals = HashMap::new();
+    for line in text.lines() {
+        let Some((_, user)) = line.rsplit_once(",pid=") else {
+            continue;
+        };
+        let Some(pid) = user.split(',').next().and_then(|v| v.parse().ok()) else {
+            continue;
+        };
+        let field = |key: &str| {
+            line.split_ascii_whitespace()
+                .find_map(|w| w.strip_prefix(key))
+        };
+        let Some(cookie) = field("sk:") else { continue };
+        let n = |key| field(key).and_then(|v| v.parse().ok()).unwrap_or(0);
+        totals.insert(
+            (Pid(pid), cookie.into()),
+            NetworkTotals {
+                bytes_in: n("bytes_received:"),
+                bytes_out: n("bytes_sent:"),
+                packets_in: n("segs_in:"),
+                packets_out: n("segs_out:"),
+            },
+        );
+    }
+    totals
 }
 
 /// Parses `nettop -P -L 1 -x` CSV. Columns are located by header name because
@@ -136,6 +172,16 @@ fn parse_nettop_csv(csv: &str) -> HashMap<Pid, NetworkTotals> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ss_keeps_sockets_separate_and_skips_unattributed_rows() {
+        let data = parse_ss(
+            r#"0 0 127.0.0.1:1234 127.0.0.1:8080 users:(("app",pid=23,fd=4)) ino:556 sk:a2 bytes_sent:45 bytes_received:123 segs_in:5
+0 0 10.0.0.1:1234 10.0.0.2:80 sk:a3 bytes_sent:450"#,
+        );
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[&(Pid(23), "a2".into())].bytes_in, 123);
+    }
 
     const SAMPLE: &str = ",packets_in,bytes_in,packets_out,bytes_out,\n\
         launchd.1,0,0,0,0,\n\

@@ -21,6 +21,10 @@ use crate::units::{Bytes, Pid, Rate, compact_duration};
 /// A column a process table can show. Each variant knows how to title,
 /// size, sort and render itself, so pages just pick a list of columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "columns depend on native counter availability")
+)]
 pub enum ProcessColumn {
     Name,
     Pid,

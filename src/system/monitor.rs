@@ -9,7 +9,6 @@ use super::sampler::Sampler;
 use super::snapshot::Snapshot;
 use crate::units::Ratio;
 
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_LEN: usize = 120;
 
 /// Shared model that every page observes. Owns the sampling loop.
@@ -39,11 +38,15 @@ impl Monitor {
                         })
                         .await;
                     sampler = returned;
-                    let alive = this.update(cx, |monitor, cx| monitor.push(snapshot, cx));
-                    if alive.is_err() {
+                    let Ok(interval) = this.update(cx, |monitor, cx| {
+                        monitor.push(snapshot, cx);
+                        Duration::from_secs(
+                            crate::settings::Settings::get(cx).refresh_speed.seconds(),
+                        )
+                    }) else {
                         break;
-                    }
-                    cx.background_executor().timer(SAMPLE_INTERVAL).await;
+                    };
+                    cx.background_executor().timer(interval).await;
                 }
             }
         });

@@ -35,10 +35,37 @@ impl ThemePreference {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum RefreshSpeed {
+    #[default]
+    Fast,
+    Normal,
+    Slow,
+}
+
+impl RefreshSpeed {
+    pub fn seconds(self) -> u64 {
+        match self {
+            Self::Fast => 1,
+            Self::Normal => 2,
+            Self::Slow => 5,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fast => Self::Normal,
+            Self::Normal => Self::Slow,
+            Self::Slow => Self::Fast,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemePreference,
+    pub refresh_speed: RefreshSpeed,
     pub group_by_app: bool,
     /// Finished GPU benchmarks, newest first.
     pub benchmarks: Vec<BenchRecord>,
@@ -48,6 +75,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::System,
+            refresh_speed: RefreshSpeed::default(),
             group_by_app: true,
             benchmarks: Vec::new(),
         }

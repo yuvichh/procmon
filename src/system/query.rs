@@ -45,6 +45,7 @@ mod tests {
 
     fn process(pid: u32, name: &str, app: &str) -> ProcessInfo {
         ProcessInfo {
+            trend: None,
             pid: Pid(pid),
             name: name.to_string().into(),
             app: app.to_string().into(),

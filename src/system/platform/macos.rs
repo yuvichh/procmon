@@ -45,6 +45,7 @@ pub fn threads(pid: Pid, hint: u32) -> Option<Vec<ThreadSample>> {
                 id: ThreadId(handle),
                 name: thread_name(&info),
                 state: run_state(info.pth_run_state),
+                cpu_seconds: None,
                 cpu: Ratio::new(f64::from(info.pth_cpu_usage) / TH_USAGE_SCALE),
             })
         })
@@ -130,4 +131,8 @@ fn sysctl_i32(name: &CStr) -> Option<i32> {
         )
     };
     (status == 0).then_some(value)
+}
+
+pub fn power() -> Option<String> {
+    None
 }
