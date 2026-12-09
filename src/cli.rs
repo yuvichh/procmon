@@ -7,7 +7,7 @@ const USAGE: &str = "\
 Usage: procmon [OPTIONS]
 
 Options:
-  --page <name>      Open on a page: memory, activity, storage, devices,
+  --page <name>      Open on a page: overview, memory, activity, storage, devices,
                      graphics or recovery
   --scan <path>      Open Storage and start scanning <path>
   --recover <path>   Open Recovery and search a disk (e.g. /dev/sdb) or a
@@ -55,7 +55,7 @@ impl LaunchOptions {
             (None, Some(_), ..) => Page::Storage,
             (None, None, Some(_), _) => Page::Recovery,
             (None, None, None, Some(_)) => Page::Activity,
-            (None, None, None, None) => Page::Memory,
+            (None, None, None, None) => Page::Overview,
         }
     }
 }

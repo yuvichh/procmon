@@ -25,6 +25,8 @@ use crate::units::{Pid, Ratio, compact_duration};
 const ATTENTION_LIMIT: usize = 8;
 
 pub struct ActivityPage {
+    #[cfg(not(target_os = "macos"))]
+    sleep_requests: Option<String>,
     monitor: Entity<Monitor>,
     table: Entity<TableState<ProcessTable>>,
     search: Entity<InputState>,
@@ -36,8 +38,11 @@ impl ActivityPage {
         let columns = vec![
             ProcessColumn::Name,
             ProcessColumn::Cpu,
+            #[cfg(target_os = "macos")]
             ProcessColumn::Syscalls,
+            #[cfg(any(windows, target_os = "macos"))]
             ProcessColumn::ContextSwitches,
+            #[cfg(target_os = "macos")]
             ProcessColumn::Wakeups,
             ProcessColumn::NetIn,
             ProcessColumn::NetOut,
@@ -85,6 +90,8 @@ impl ActivityPage {
             }
         });
         Self {
+            #[cfg(not(target_os = "macos"))]
+            sleep_requests: None,
             monitor,
             table,
             search,
@@ -184,7 +191,7 @@ impl ActivityPage {
                             .child(
                                 Icon::new(IconName::CircleCheck).text_color(Tint::Green.strong()),
                             )
-                            .child("No blocked threads or processes flooding the kernel."),
+                            .child("No sustained CPU or thread problems detected in the sampled processes."),
                     )
                 } else {
                     card.child(v_flex().gap_1().children(rows)).when(
@@ -227,7 +234,7 @@ fn coverage_note(coverage: ProbeCoverage) -> SharedString {
     if coverage.denied == 0 {
         "All processes inspected".into()
     } else {
-        format!("{} root processes hidden (needs sudo)", coverage.denied).into()
+        format!("{} processes could not be inspected", coverage.denied).into()
     }
 }
 
@@ -320,10 +327,24 @@ fn thread_alert_row(alert: &ThreadAlert, _: &App) -> AttentionRow {
 
 fn noisy_row(process: &ProcessInfo, reasons: &[NoiseReason], _: &App) -> AttentionRow {
     let activity = process.activity.unwrap_or_default();
-    let mut detail = format!(
-        "{} syscalls · {} switches · {} IPC · {} wakeups",
-        activity.syscalls, activity.context_switches, activity.mach_messages, activity.idle_wakeups
-    );
+    let mut detail = format!("{} page faults", activity.page_faults);
+    if cfg!(target_os = "macos") {
+        detail.push_str(&format!(
+            " · {} syscalls · {} wakeups",
+            activity.syscalls, activity.idle_wakeups
+        ));
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        detail.push_str(&format!(" · {} switches", activity.context_switches));
+    }
+    if let Some((duration, avg)) = process.trend
+        && reasons.contains(&NoiseReason::SustainedCpu)
+    {
+        detail = format!(
+            "Averaging {avg:.0}% of a core for {}",
+            compact_duration(duration)
+        );
+    }
     if let Some(network) = process.network {
         detail.push_str(&format!(" · {} packets", network.packets));
     }
@@ -344,26 +365,57 @@ impl Render for ActivityPage {
         let Some(snapshot) = self.monitor.read(cx).latest() else {
             return v_flex().size_full().p_8().child(header).into_any_element();
         };
+        let body = page_body()
+            .child(header)
+            .child(self.render_cpu(&snapshot.cpu, cx))
+            .child(self.render_attention(&snapshot, cx));
+        #[cfg(not(target_os = "macos"))]
+        let body = body.child(
+            Card::new()
+                .title("Sleep blockers")
+                .trailing(
+                    gpui_kit::component::button::Button::new("sleep-requests")
+                        .label("Inspect")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.spawn(async move |this, cx| {
+                                let text = cx
+                                    .background_spawn(async {
+                                        crate::system::sleep_requests().unwrap_or_else(|e| e)
+                                    })
+                                    .await;
+                                this.update(cx, |this, cx| {
+                                    this.sleep_requests = Some(text);
+                                    cx.notify();
+                                })
+                                .ok();
+                            })
+                            .detach();
+                        })),
+                )
+                .children(
+                    self.sleep_requests
+                        .clone()
+                        .map(|text| div().text_sm().child(text)),
+                ),
+        );
         page_scroll("activity-page")
             .child(
-                page_body()
-                    .child(header)
-                    .child(self.render_cpu(&snapshot.cpu, cx))
-                    .child(self.render_attention(&snapshot, cx))
-                    .child(
-                        div().flex_1().min_h(px(380.)).flex().child(
-                            Card::new()
-                                .grow()
-                                .title("Processes by CPU")
-                                .trailing(search_field(&self.search))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .child(DataTable::new(&self.table).bordered(false).small()),
-                                ),
-                        ),
+                body.child(
+                    div().flex_1().min_h(px(380.)).flex().child(
+                        Card::new()
+                            .grow()
+                            .title("Processes by CPU")
+                            .trailing(search_field(&self.search))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(DataTable::new(&self.table).bordered(false).small()),
+                            ),
                     ),
+                ),
             )
             .into_any_element()
     }

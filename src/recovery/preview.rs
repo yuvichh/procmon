@@ -19,6 +19,48 @@ pub struct Preview {
 
 pub fn has_preview(format: Option<Format>) -> bool {
     image_format(format).is_some()
+        || format.is_some_and(|f| camera_raw(f) || super::media_preview::has_image(f))
+}
+
+fn camera_raw(format: Format) -> bool {
+    matches!(
+        format,
+        Format::Cr2
+            | Format::Cr3
+            | Format::Nef
+            | Format::Arw
+            | Format::Dng
+            | Format::Orf
+            | Format::Pef
+            | Format::Raf
+    )
+}
+
+/// Many cameras store a finished JPEG in their raw file. Only search the
+/// front of the file and decode a bounded number of candidates.
+fn raw_thumbnail(file: &FoundFile, source: &dyn ByteSource, side: u32) -> Option<Preview> {
+    let bytes = read(file, source, 0, 4 << 20)?;
+    let mut best = None;
+    let mut largest = 0;
+    for (pos, _) in bytes
+        .windows(3)
+        .enumerate()
+        .filter(|(_, b)| *b == [0xff, 0xd8, 0xff])
+        .take(8)
+    {
+        if let Ok(image) = image::load_from_memory_with_format(&bytes[pos..], ImageFormat::Jpeg) {
+            let area = u64::from(image.width()) * u64::from(image.height());
+            if area > largest {
+                largest = area;
+                best = Some(Preview {
+                    image: bgra(image.thumbnail(side, side).to_rgba8()),
+                    pixels: None,
+                    date: None,
+                });
+            }
+        }
+    }
+    best
 }
 
 fn image_format(format: Option<Format>) -> Option<ImageFormat> {
@@ -35,7 +77,12 @@ fn image_format(format: Option<Format>) -> Option<ImageFormat> {
 
 /// A picture of `file` at most `side` pixels on its longer side.
 pub fn thumbnail(file: &FoundFile, source: &dyn ByteSource, side: u32) -> Option<Preview> {
-    let format = image_format(file.format)?;
+    if file.format.is_some_and(camera_raw) {
+        return raw_thumbnail(file, source, side);
+    }
+    let Some(format) = image_format(file.format) else {
+        return super::media_preview::thumbnail(file, source, side);
+    };
     // A JPEG's EXIF block usually carries a small copy of the photo, which
     // spares decoding every megapixel.
     let head = read(file, source, 0, 128 * 1024)?;
@@ -104,7 +151,7 @@ pub fn read(
     Some(bytes)
 }
 
-fn bgra(mut image: RgbaImage) -> RgbaImage {
+pub(super) fn bgra(mut image: RgbaImage) -> RgbaImage {
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
     }

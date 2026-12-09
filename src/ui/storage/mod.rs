@@ -1,5 +1,8 @@
 mod browse;
+mod cleanup;
 mod largest;
+#[cfg(windows)]
+mod partitions;
 mod treemap;
 
 use std::cell::Cell;
@@ -24,6 +27,11 @@ use crate::ui::widgets::{Card, Meter, PageHeader, page_body, page_scroll};
 use browse::{Browse, BrowseMode};
 
 pub struct StoragePage {
+    cleanup: gpui_kit::Entity<cleanup::Cleanup>,
+    #[cfg(windows)]
+    partitions: gpui_kit::Entity<partitions::Partitions>,
+    #[cfg(windows)]
+    _partition_updates: gpui_kit::Subscription,
     volumes: Vec<Volume>,
     state: ScanState,
     /// Size of the treemap area in the last frame; drives the layout aspect ratio.
@@ -46,8 +54,21 @@ enum ScanState {
 }
 
 impl StoragePage {
-    pub fn new(scan: Option<PathBuf>, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(scan: Option<PathBuf>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(windows)]
+        let partitions = cx.new(|cx| partitions::Partitions::new(_window, cx));
+        #[cfg(windows)]
+        let partition_updates =
+            cx.subscribe(&partitions, |this, _, _: &partitions::LayoutChanged, cx| {
+                this.volumes = storage::list_volumes();
+                cx.notify();
+            });
         let mut page = Self {
+            cleanup: cx.new(|_| cleanup::Cleanup::default()),
+            #[cfg(windows)]
+            partitions,
+            #[cfg(windows)]
+            _partition_updates: partition_updates,
             volumes: storage::list_volumes(),
             state: ScanState::Idle,
             treemap_bounds: Rc::default(),
@@ -56,6 +77,10 @@ impl StoragePage {
             page.start_scan(root, cx);
         }
         page
+    }
+
+    pub(super) fn volumes(&self) -> &[Volume] {
+        &self.volumes
     }
 
     fn start_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
@@ -97,7 +122,12 @@ impl StoragePage {
         let root = match &self.state {
             ScanState::Ready(browse) => browse.tree.root_path().to_path_buf(),
             ScanState::Failed { root, .. } => root.clone(),
-            ScanState::Idle | ScanState::Scanning { .. } => return,
+            ScanState::Idle => {
+                self.volumes = storage::list_volumes();
+                cx.notify();
+                return;
+            }
+            ScanState::Scanning { .. } => return,
         };
         self.start_scan(root, cx);
     }
@@ -496,8 +526,8 @@ impl Render for StoragePage {
                     .small()
                     .outline()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(home) = std::env::var_os("HOME") {
-                            this.start_scan(PathBuf::from(home), cx);
+                        if let Some(home) = std::env::home_dir() {
+                            this.start_scan(home, cx);
                         }
                     })),
             )
@@ -511,8 +541,14 @@ impl Render for StoragePage {
             );
         let volumes = self.render_volumes(cx);
         let scan_area = self.render_scan_area(cx);
+        let body = page_body()
+            .child(header)
+            .child(volumes)
+            .child(self.cleanup.clone());
+        #[cfg(windows)]
+        let body = body.child(self.partitions.clone());
         page_scroll("storage-page").child(
-            page_body().child(header).child(volumes).child(
+            body.child(
                 div()
                     .flex_1()
                     .min_h(px(420.))

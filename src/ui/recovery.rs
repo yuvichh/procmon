@@ -485,7 +485,7 @@ impl RecoveryPage {
                                     .small()
                                     .primary()
                                     .on_click(|_, _, cx| {
-                                        if recovery::relaunch_elevated() {
+                                        if recovery::relaunch_elevated(Page::Recovery) {
                                             cx.quit();
                                         }
                                     }),
@@ -964,6 +964,9 @@ fn tile(
 
 /// A larger look at one file, with everything known about it.
 struct FoundPreview {
+    source: Arc<dyn ByteSource>,
+    playing: bool,
+    playback_error: Option<String>,
     file: FoundFile,
     image: Option<Arc<RenderImage>>,
     loading: bool,
@@ -980,6 +983,7 @@ impl FoundPreview {
         let loading = recovery::has_preview(file.format);
         if loading {
             let target = file.clone();
+            let source = source.clone();
             cx.spawn(async move |this, cx| {
                 let image = cx
                     .background_spawn(async move {
@@ -997,6 +1001,9 @@ impl FoundPreview {
             .detach();
         }
         Self {
+            source,
+            playing: false,
+            playback_error: None,
             file,
             image: None,
             loading,
@@ -1089,6 +1096,44 @@ impl Render for FoundPreview {
                             )
                             .child(div().flex_1().min_w_0().child(value))
                     })),
+            )
+            .when(recovery::can_play(file.format), |col| {
+                col.child(
+                    Button::new("play-preview")
+                        .label("Play preview")
+                        .small()
+                        .outline()
+                        .loading(self.playing)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.playing {
+                                return;
+                            }
+                            this.playing = true;
+                            this.playback_error = None;
+                            cx.notify();
+                            let file = this.file.clone();
+                            let source = this.source.clone();
+                            cx.spawn(async move |this, cx| {
+                                let result = cx
+                                    .background_spawn(async move {
+                                        recovery::play(&file, source.as_ref())
+                                    })
+                                    .await;
+                                this.update(cx, |this, cx| {
+                                    this.playing = false;
+                                    this.playback_error = result.err();
+                                    cx.notify();
+                                })
+                                .ok();
+                            })
+                            .detach();
+                        })),
+                )
+            })
+            .children(
+                self.playback_error
+                    .clone()
+                    .map(|e| div().text_sm().child(e)),
             )
             .child(
                 Button::new("recover-one")

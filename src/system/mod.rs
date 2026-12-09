@@ -7,14 +7,10 @@ mod platform;
 pub mod query;
 mod sampler;
 pub mod snapshot;
+mod trends;
 
 pub use monitor::Monitor;
 pub use platform::{ThreadRunState, ThreadSample, executable_path};
 
-use crate::units::Pid;
-
-/// Current threads of one process, or `None` if it cannot be inspected.
-pub fn inspect_threads(pid: Pid) -> Option<Vec<ThreadSample>> {
-    let hint = platform::task_counters(pid).map_or(64, |c| c.threads);
-    platform::threads(pid, hint + platform::THREAD_SLACK)
-}
+#[cfg(any(target_os = "linux", windows))]
+pub use platform::{open_files, sleep_requests, stacks};

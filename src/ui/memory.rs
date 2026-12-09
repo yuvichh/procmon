@@ -1,3 +1,4 @@
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::table::{DataTable, TableState};
@@ -102,10 +103,15 @@ impl MemoryPage {
             MemoryPressure::Critical => Tag::danger(),
             MemoryPressure::Unknown => Tag::secondary(),
         };
-        tag.outline()
-            .rounded_full()
-            .small()
-            .child(format!("Pressure · {}", pressure.label()))
+        tag.outline().rounded_full().small().child(format!(
+            "{} · {}",
+            if cfg!(target_os = "macos") {
+                "Pressure"
+            } else {
+                "Estimated pressure"
+            },
+            pressure.label()
+        ))
     }
 
     fn render_overview(&self, memory: &MemoryStats, cx: &Context<Self>) -> AnyElement {
@@ -166,7 +172,7 @@ impl MemoryPage {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Used, last two minutes"),
+                            .child("Recent memory use"),
                     )
                     .child(div().h(px(48.)).w_full().child(Sparkline::new(
                         history.iter(),
@@ -187,18 +193,64 @@ impl Render for MemoryPage {
         };
         let memory = snapshot.memory;
         let process_count = snapshot.processes.len();
+        let threshold = (300 * 1024 * 1024).max(memory.total.0 / 50);
+        let mut idle: Vec<_> = snapshot
+            .processes
+            .iter()
+            .filter(|p| {
+                p.memory.0 >= threshold
+                    && p.trend
+                        .is_some_and(|(duration, cpu)| duration.as_secs() >= 60 && cpu < 3.)
+            })
+            .collect();
+        idle.sort_by_key(|p| std::cmp::Reverse(p.memory));
+        let idle = (!idle.is_empty()).then(|| {
+            Card::new()
+                .title("Low CPU use for a minute or more")
+                .children(idle.into_iter().take(8).enumerate().map(|(i, p)| {
+                    let (monitor, pid, name) = (self.monitor.clone(), p.pid, p.name.clone());
+                    h_flex()
+                        .gap_3()
+                        .child(div().flex_1().child(p.name.clone()))
+                        .child(p.memory.binary().to_string())
+                        .child(
+                            Button::new(("inspect-idle", i))
+                                .ghost()
+                                .small()
+                                .label("Inspect")
+                                .on_click(move |_, window, cx| {
+                                    ProcessDetail::open(
+                                        pid,
+                                        name.clone(),
+                                        monitor.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                        )
+                }))
+        });
+        let body = page_body()
+            .child(header.action(Self::pressure_tag(memory.pressure)))
+            .child(self.render_overview(&memory, cx));
+        #[cfg(not(target_os = "macos"))]
+        let body = body.child(
+            h_flex().flex_wrap().gap_4().children(
+                snapshot
+                    .memory_details
+                    .iter()
+                    .map(|(label, bytes)| Stat::new(*label, bytes.binary().to_string())),
+            ),
+        );
         page_scroll("memory-page")
             .child(
-                page_body()
-                    .child(header.action(Self::pressure_tag(memory.pressure)))
-                    .child(self.render_overview(&memory, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(380.))
-                            .flex()
-                            .child(self.render_consumers(process_count, cx)),
-                    ),
+                body.children(idle).child(
+                    div()
+                        .flex_1()
+                        .min_h(px(380.))
+                        .flex()
+                        .child(self.render_consumers(process_count, cx)),
+                ),
             )
             .into_any_element()
     }

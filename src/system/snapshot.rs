@@ -11,6 +11,11 @@ use crate::units::{Bytes, Percent, Pid, Rate, Ratio, ThreadId, Throughput};
 /// Everything measured in one sampling pass.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    #[cfg(not(target_os = "macos"))]
+    pub memory_details: Vec<(&'static str, Bytes)>,
+    pub received: Throughput,
+    pub sent: Throughput,
+    pub power: Option<String>,
     pub memory: MemoryStats,
     pub cpu: CpuStats,
     /// `None` where no GPU readings are available.
@@ -18,6 +23,7 @@ pub struct Snapshot {
     pub processes: Vec<ProcessInfo>,
     pub thread_alerts: Vec<ThreadAlert>,
     pub coverage: ProbeCoverage,
+    pub threads: std::sync::Arc<std::collections::HashMap<Pid, Vec<super::ThreadSample>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,13 +52,6 @@ pub struct MemoryBreakdown {
     pub free: Bytes,
 }
 
-#[cfg_attr(
-    not(target_os = "macos"),
-    allow(
-        dead_code,
-        reason = "only macOS reports a memory pressure level so far"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPressure {
     Normal,
@@ -62,6 +61,18 @@ pub enum MemoryPressure {
 }
 
 impl MemoryPressure {
+    #[cfg(not(target_os = "macos"))]
+    pub fn from_available(available: Bytes, total: Bytes) -> Self {
+        if total == Bytes::ZERO {
+            return Self::Unknown;
+        }
+        match available.ratio_of(total).get() {
+            r if r < 0.05 => Self::Critical,
+            r if r < 0.15 => Self::Warning,
+            _ => Self::Normal,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             MemoryPressure::Normal => "Normal",
@@ -89,6 +100,7 @@ pub struct LoadAverage {
 
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
+    pub trend: Option<(Duration, f64)>,
     pub pid: Pid,
     pub name: SharedString,
     /// Application the process belongs to (its outermost `.app` bundle), or
@@ -121,6 +133,12 @@ impl ProcessInfo {
             .as_ref()
             .map(ActivityRates::noise_reasons)
             .unwrap_or_default();
+        if self
+            .trend
+            .is_some_and(|(duration, cpu)| duration.as_secs() >= 30 && cpu >= 80.)
+        {
+            reasons.push(NoiseReason::SustainedCpu);
+        }
         if self
             .network
             .is_some_and(|n| n.packets.per_sec() >= Self::PACKETS)
@@ -184,6 +202,7 @@ pub struct ActivityRates {
 /// Why a process was flagged as noisy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoiseReason {
+    SustainedCpu,
     Syscalls,
     ContextSwitches,
     MachMessages,
@@ -195,6 +214,7 @@ pub enum NoiseReason {
 impl NoiseReason {
     pub fn label(self) -> &'static str {
         match self {
+            NoiseReason::SustainedCpu => "sustained CPU",
             NoiseReason::Syscalls => "syscall storm",
             NoiseReason::ContextSwitches => "context-switch thrash",
             NoiseReason::MachMessages => "IPC flood",
@@ -290,6 +310,7 @@ mod tests {
 
     fn process(app: &str, memory: u64) -> ProcessInfo {
         ProcessInfo {
+            trend: None,
             pid: Pid(1),
             name: app.into(),
             app: app.into(),

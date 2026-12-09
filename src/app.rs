@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use crate::actions::{
     CloseWindow, FocusSearch, Refresh, ShowActivity, ShowDevices, ShowGraphics, ShowMemory,
-    ShowRecovery, ShowStorage, ToggleSidebar,
+    ShowOverview, ShowRecovery, ShowStorage, ToggleSidebar,
 };
 use crate::cli::LaunchOptions;
 use crate::settings::{Settings, ThemePreference};
@@ -28,6 +28,7 @@ use crate::ui::storage::StoragePage;
 /// A top-level destination in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
+    Overview,
     Memory,
     Activity,
     Storage,
@@ -38,15 +39,17 @@ pub enum Page {
 
 impl Page {
     /// In shortcut order: ⌘1 is Memory, ⌘6 is Recovery.
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
         Page::Memory,
         Page::Activity,
         Page::Storage,
         Page::Devices,
         Page::Graphics,
         Page::Recovery,
+        Page::Overview,
     ];
-    const MONITOR: [Page; 5] = [
+    const MONITOR: [Page; 6] = [
+        Page::Overview,
         Page::Memory,
         Page::Activity,
         Page::Graphics,
@@ -56,6 +59,7 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
+            Page::Overview => "Overview",
             Page::Memory => "Memory",
             Page::Activity => "Activity",
             Page::Storage => "Storage",
@@ -67,6 +71,7 @@ impl Page {
 
     pub fn subtitle(self) -> &'static str {
         match self {
+            Page::Overview => "System activity",
             Page::Memory => "RAM, swap and the processes holding it",
             Page::Activity => "CPU load, blocked threads and noisy processes",
             Page::Storage => "Volumes and what is taking up space",
@@ -78,6 +83,7 @@ impl Page {
 
     pub fn icon(self) -> Icon {
         match self {
+            Page::Overview => Icon::new(gpui_kit::assets::IconName::LayoutDashboard),
             Page::Memory => Icon::new(IconName::MemoryStick),
             Page::Activity => Icon::new(IconName::Cpu),
             Page::Storage => Icon::new(IconName::HardDrive),
@@ -124,6 +130,7 @@ pub struct AppShell {
 }
 
 struct PageViews {
+    overview: Entity<crate::ui::overview::OverviewPage>,
     memory: Entity<MemoryPage>,
     activity: Entity<ActivityPage>,
     storage: Entity<StoragePage>,
@@ -135,6 +142,7 @@ struct PageViews {
 impl PageViews {
     fn get(&self, page: Page) -> AnyView {
         match page {
+            Page::Overview => self.overview.clone().into(),
             Page::Memory => self.memory.clone().into(),
             Page::Activity => self.activity.clone().into(),
             Page::Storage => self.storage.clone().into(),
@@ -166,15 +174,25 @@ impl AppShell {
                 Theme::sync_system_appearance(Some(window), cx);
             }
         });
+        let storage = cx.new(|cx| StoragePage::new(options.scan.clone(), window, cx));
+        let devices = cx.new(|cx| DevicesPage::new(window, cx));
         let page = options.initial_page();
         monitor.read(cx).set_gpu_detail(page == Page::Graphics);
         Self {
             page,
             views: PageViews {
+                overview: cx.new(|cx| {
+                    crate::ui::overview::OverviewPage::new(
+                        monitor.clone(),
+                        storage.clone(),
+                        devices.clone(),
+                        cx,
+                    )
+                }),
                 memory: cx.new(|cx| MemoryPage::new(monitor.clone(), window, cx)),
                 activity: cx.new(|cx| ActivityPage::new(monitor.clone(), window, cx)),
-                storage: cx.new(|cx| StoragePage::new(options.scan.clone(), window, cx)),
-                devices: cx.new(|cx| DevicesPage::new(window, cx)),
+                storage,
+                devices,
                 graphics: cx.new(|cx| GraphicsPage::new(monitor.clone(), window, cx)),
                 recovery: cx.new(|cx| RecoveryPage::new(options.recover.clone(), window, cx)),
             },
@@ -195,7 +213,7 @@ impl AppShell {
                 .views
                 .activity
                 .update(cx, |page, cx| page.focus_search(window, cx)),
-            Page::Storage | Page::Devices | Page::Graphics | Page::Recovery => {}
+            Page::Overview | Page::Storage | Page::Devices | Page::Graphics | Page::Recovery => {}
         }
     }
 
@@ -228,7 +246,7 @@ impl AppShell {
             Page::Devices => self.views.devices.update(cx, |page, cx| page.refresh(cx)),
             Page::Recovery => self.views.recovery.update(cx, |page, cx| page.refresh(cx)),
             // These update live every second.
-            Page::Memory | Page::Activity | Page::Graphics => {}
+            Page::Overview | Page::Memory | Page::Activity | Page::Graphics => {}
         }
     }
 
@@ -250,6 +268,7 @@ impl AppShell {
         };
         let items = Page::MONITOR.map(|page| item(page, cx));
         let tools = item(Page::Recovery, cx);
+        let refresh = Settings::get(cx).refresh_speed;
         let preference = Settings::get(cx).theme;
         let theme_icon = match preference {
             ThemePreference::System => Icon::new(gpui_kit::assets::IconName::Monitor),
@@ -262,15 +281,35 @@ impl AppShell {
             .child(SidebarGroup::new("Monitor").child(SidebarMenu::new().children(items)))
             .child(SidebarGroup::new("Tools").child(SidebarMenu::new().child(tools)))
             .footer(
-                Button::new("theme")
-                    .icon(theme_icon)
-                    .ghost()
-                    .small()
-                    .when(!collapsed, |button| {
-                        button.label(format!("Theme: {}", preference.label()))
-                    })
-                    .tooltip("Switch between system, light and dark")
-                    .on_click(cx.listener(|_, _, window, cx| Self::cycle_theme(window, cx))),
+                v_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("update-speed")
+                            .icon(gpui_kit::assets::IconName::Timer)
+                            .small()
+                            .ghost()
+                            .when(!collapsed, |b| {
+                                b.label(format!("Update every {}s", refresh.seconds()))
+                            })
+                            .tooltip("Change the sampling interval")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                Settings::update(cx, |s| s.refresh_speed = s.refresh_speed.next());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("theme")
+                            .icon(theme_icon)
+                            .ghost()
+                            .small()
+                            .when(!collapsed, |button| {
+                                button.label(format!("Theme: {}", preference.label()))
+                            })
+                            .tooltip("Switch between system, light and dark")
+                            .on_click(
+                                cx.listener(|_, _, window, cx| Self::cycle_theme(window, cx)),
+                            ),
+                    ),
             )
     }
 }
@@ -282,6 +321,9 @@ impl Render for AppShell {
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
+            .on_action(
+                cx.listener(|this, _: &ShowOverview, _, cx| this.navigate(Page::Overview, cx)),
+            )
             .on_action(cx.listener(|this, _: &ShowMemory, _, cx| this.navigate(Page::Memory, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowActivity, _, cx| this.navigate(Page::Activity, cx)),

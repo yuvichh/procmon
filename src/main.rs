@@ -41,6 +41,7 @@ fn main() {
                 .unwrap_or(preferred);
             let bounds = Bounds::centered(None, window_size, cx);
             let options = WindowOptions {
+                app_id: Some("procmon".into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(720.), px(480.))),
                 ..TitleBar::window_options()
@@ -48,6 +49,7 @@ fn main() {
 
             cx.spawn(async move |cx| {
                 cx.open_window(options, |window, cx| {
+                    window.set_window_title("Procmon");
                     if let Err(err) = theme::init(window, cx) {
                         eprintln!("procmon: falling back to default theme: {err:#}");
                     }
@@ -59,3 +61,6 @@ fn main() {
             .detach();
         });
 }
+
+#[cfg(windows)]
+mod windows_shell;

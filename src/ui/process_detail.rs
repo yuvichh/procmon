@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use crate::system::control::{self, Signal};
 use crate::system::snapshot::ProcessInfo;
-use crate::system::{Monitor, ThreadRunState, ThreadSample, executable_path, inspect_threads};
+use crate::system::{Monitor, ThreadRunState, ThreadSample, executable_path};
 use crate::theme::Tint;
 use crate::ui::widgets::Stat;
 use crate::units::{Pid, compact_duration};
@@ -24,7 +24,11 @@ pub struct ProcessDetail {
     name: SharedString,
     monitor: Entity<Monitor>,
     executable: Option<PathBuf>,
-    threads: Option<Vec<ThreadSample>>,
+    #[cfg(any(target_os = "linux", windows))]
+    stack_text: Option<String>,
+    origin: String,
+    #[cfg(any(target_os = "linux", windows))]
+    reading: bool,
     _observer: Subscription,
 }
 
@@ -44,15 +48,59 @@ impl ProcessDetail {
     }
 
     fn new(pid: Pid, name: SharedString, monitor: Entity<Monitor>, cx: &mut Context<Self>) -> Self {
-        let observer = cx.observe(&monitor, |this, _, cx| {
-            this.threads = inspect_threads(this.pid);
+        let observer = cx.observe(&monitor, |_, _, cx| {
             cx.notify();
         });
+        cx.spawn(async move |this, cx| {
+            let origin = cx
+                .background_spawn(async move {
+                    let id = sysinfo::Pid::from_u32(pid.0);
+                    let mut system = sysinfo::System::new();
+                    system.refresh_processes_specifics(
+                        sysinfo::ProcessesToUpdate::Some(&[id]),
+                        true,
+                        sysinfo::ProcessRefreshKind::nothing()
+                            .without_tasks()
+                            .with_cmd(sysinfo::UpdateKind::Always),
+                    );
+                    system
+                        .process(id)
+                        .map(|p| {
+                            let mut parts: Vec<String> = p
+                                .parent()
+                                .map(|id| format!("Parent PID {id}"))
+                                .into_iter()
+                                .collect();
+                            if !p.cmd().is_empty() {
+                                parts.push(
+                                    p.cmd()
+                                        .iter()
+                                        .map(|s| s.to_string_lossy())
+                                        .collect::<Vec<_>>()
+                                        .join(" "),
+                                );
+                            }
+                            parts.join("\n")
+                        })
+                        .unwrap_or_default()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.origin = origin;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         Self {
             pid,
+            origin: String::new(),
+            #[cfg(any(target_os = "linux", windows))]
+            reading: false,
             name,
             executable: executable_path(pid),
-            threads: inspect_threads(pid),
+            #[cfg(any(target_os = "linux", windows))]
+            stack_text: None,
             monitor,
             _observer: observer,
         }
@@ -98,30 +146,41 @@ impl ProcessDetail {
         let dash = || "—".to_string();
         let activity = process.activity;
         let network = process.network;
-        let stats = [
+        let mut stats = vec![
             Stat::new("Memory", process.memory.binary().to_string()),
             Stat::new("CPU", process.cpu.to_string()),
             Stat::new("Running for", compact_duration(process.run_time)),
             Stat::new("Disk", process.disk_read.to_string())
                 .hint(format!("{} written", process.disk_write)),
             Stat::new(
-                "Network",
-                network.map_or_else(dash, |n| n.received.to_string()),
-            )
-            .hint(network.map_or_else(dash, |n| format!("{} sent", n.sent))),
-            Stat::new(
+                "Page faults",
+                activity.map_or_else(dash, |a| a.page_faults.to_string()),
+            ),
+        ];
+        if cfg!(any(windows, target_os = "macos")) {
+            stats.push(Stat::new(
+                "Context switches",
+                activity.map_or_else(dash, |a| a.context_switches.to_string()),
+            ));
+        }
+        if let Some(n) = network {
+            stats.push(
+                Stat::new("Network", n.received.to_string()).hint(format!("{} sent", n.sent)),
+            );
+        }
+        if cfg!(target_os = "macos") {
+            stats.push(Stat::new(
                 "Syscalls",
                 activity.map_or_else(dash, |a| a.syscalls.to_string()),
-            )
-            .hint(
-                activity.map_or_else(dash, |a| format!("{} context switches", a.context_switches)),
-            ),
-            Stat::new(
-                "Wakeups",
-                activity.map_or_else(dash, |a| a.idle_wakeups.to_string()),
-            )
-            .hint(activity.map_or_else(dash, |a| format!("{} IPC messages", a.mach_messages))),
-        ];
+            ));
+            stats.push(
+                Stat::new(
+                    "Wakeups",
+                    activity.map_or_else(dash, |a| a.idle_wakeups.to_string()),
+                )
+                .hint(activity.map_or_else(dash, |a| format!("{} IPC messages", a.mach_messages))),
+            );
+        }
         h_flex()
             .flex_wrap()
             .gap_x_8()
@@ -132,11 +191,12 @@ impl ProcessDetail {
 
     fn render_threads(&self, cx: &App) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let Some(threads) = &self.threads else {
+        let snapshot = self.monitor.read(cx).latest();
+        let Some(threads) = snapshot.as_ref().and_then(|s| s.threads.get(&self.pid)) else {
             return div()
                 .text_sm()
                 .text_color(muted)
-                .child("Thread details need permission — run Procmon with sudo to inspect system processes.")
+                .child("Waiting for readable thread information.")
                 .into_any_element();
         };
         let mut threads = threads.clone();
@@ -182,11 +242,80 @@ impl ProcessDetail {
             .into_any_element()
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    fn render_stacks(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = |id, label, probe: fn(Pid) -> Result<String, String>| {
+            Button::new(id)
+                .small()
+                .outline()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.reading {
+                        return;
+                    }
+                    this.reading = true;
+                    this.stack_text = Some("Reading…".into());
+                    let pid = this.pid;
+                    cx.notify();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx.background_spawn(async move { probe(pid) }).await;
+                        this.update(cx, |this, cx| {
+                            this.reading = false;
+                            this.stack_text = Some(result.unwrap_or_else(|e| e));
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }))
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(button("read-stacks", "Read stacks", crate::system::stacks))
+                    .child(button(
+                        "read-files",
+                        "Open files and sockets",
+                        crate::system::open_files,
+                    )),
+            )
+            .children(self.stack_text.clone().map(|s| div().text_xs().child(s)))
+            .into_any_element()
+    }
+
     fn render_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let (pid, name) = (self.pid, self.name.clone());
         let force_name = name.clone();
+        let stopped = self
+            .monitor
+            .read(cx)
+            .latest()
+            .and_then(|s| {
+                s.threads.get(&pid).map(|ts| {
+                    !ts.is_empty() && ts.iter().all(|t| t.state == ThreadRunState::Stopped)
+                })
+            })
+            .unwrap_or(false);
+        let (label, signal) = if stopped {
+            ("Resume", Signal::Resume)
+        } else {
+            ("Pause", Signal::Pause)
+        };
         h_flex()
             .gap_2()
+            .child(
+                Button::new("pause-process")
+                    .label(label)
+                    .small()
+                    .outline()
+                    .on_click(move |_, window, cx| {
+                        if let Err(e) = control::send(pid, signal) {
+                            window.push_notification(Notification::error(e.to_string()), cx);
+                        }
+                    }),
+            )
             .child(
                 Button::new("quit-process")
                     .label("Quit")
@@ -207,7 +336,7 @@ impl ProcessDetail {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Quit asks politely; Force Quit cannot be ignored."),
+                    .child("Force Quit can discard unsaved work."),
             )
             .into_any_element()
     }
@@ -302,11 +431,16 @@ impl Render for ProcessDetail {
             .gap_5()
             .pb_4()
             .child(self.render_identity(cx))
+            .child(div().text_xs().child(self.origin.clone()))
             .map(|col| match &process {
-                Some(process) => col
-                    .child(Self::render_stats(process))
-                    .child(self.render_actions(cx))
-                    .child(self.render_threads(cx)),
+                Some(process) => {
+                    let col = col
+                        .child(Self::render_stats(process))
+                        .child(self.render_actions(cx));
+                    #[cfg(any(target_os = "linux", windows))]
+                    let col = col.child(self.render_stacks(cx));
+                    col.child(self.render_threads(cx))
+                }
                 None => col.child(
                     div()
                         .text_sm()

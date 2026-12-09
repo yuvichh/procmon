@@ -29,10 +29,13 @@ const NETWORK_PROBE_EVERY: u64 = 3;
 
 pub struct Sampler {
     system: System,
+    trends: super::trends::Trends,
+    interfaces: sysinfo::Networks,
     last_sample: Instant,
     passes: u64,
     counters: HashMap<Pid, TaskCounters>,
     threads: ThreadTracker,
+    samples: Arc<HashMap<Pid, Vec<ThreadSample>>>,
     thread_alerts: Vec<ThreadAlert>,
     network: NetworkProbe,
     network_rates: HashMap<Pid, NetworkRates>,
@@ -52,9 +55,12 @@ impl Sampler {
         );
         Self {
             system,
+            trends: Default::default(),
+            interfaces: sysinfo::Networks::new_with_refreshed_list(),
             last_sample: Instant::now(),
             counters: HashMap::new(),
             threads: ThreadTracker::default(),
+            samples: Arc::default(),
             passes: 0,
             thread_alerts: Vec::new(),
             network: NetworkProbe::default(),
@@ -66,7 +72,9 @@ impl Sampler {
 
     fn process_refresh_kind() -> ProcessRefreshKind {
         ProcessRefreshKind::nothing()
+            .without_tasks()
             .with_cpu()
+            .with_user(UpdateKind::OnlyIfNotSet)
             .with_memory()
             .with_disk_usage()
             .with_exe(UpdateKind::OnlyIfNotSet)
@@ -94,9 +102,16 @@ impl Sampler {
             .gpu
             .sample(self.gpu_detail.load(Ordering::Relaxed), elapsed);
 
+        let mut probe = platform::ProcessProbe::new();
+        let mut samples_by_pid = HashMap::new();
         let mut coverage = ProbeCoverage::default();
         let mut thread_alerts = Vec::new();
         let mut next_counters = HashMap::with_capacity(self.system.processes().len());
+        let own = self
+            .system
+            .process(sysinfo::Pid::from_u32(std::process::id()))
+            .and_then(|p| p.user_id())
+            .cloned();
         let processes = self
             .system
             .processes()
@@ -104,7 +119,7 @@ impl Sampler {
             .map(|process| {
                 let pid = Pid(process.pid().as_u32());
                 let name: SharedString = process.name().to_string_lossy().into_owned().into();
-                let counters = platform::task_counters(pid);
+                let counters = probe.task_counters(pid);
                 match counters {
                     Some(_) => coverage.inspected += 1,
                     None => coverage.denied += 1,
@@ -115,16 +130,33 @@ impl Sampler {
                 if let Some(counters) = counters {
                     next_counters.insert(pid, counters);
                     if probe_threads
-                        && let Some(samples) =
-                            platform::threads(pid, counters.threads + platform::THREAD_SLACK)
+                        && let Some(mut samples) =
+                            probe.threads(pid, counters.threads + platform::THREAD_SLACK)
                     {
                         self.threads
-                            .observe(pid, &name, &samples, now, &mut thread_alerts);
+                            .observe(pid, &name, &mut samples, now, &mut thread_alerts);
+                        samples_by_pid.insert(pid, samples);
                     }
                 }
+                let trend = if pid.0 > 4
+                    && pid.0 != std::process::id()
+                    && own.is_some()
+                    && process.user_id() == own.as_ref()
+                    && process.exe().is_some()
+                {
+                    self.trends.observe(
+                        pid,
+                        process.start_time(),
+                        process.accumulated_cpu_time(),
+                        now,
+                    )
+                } else {
+                    None
+                };
                 let disk = process.disk_usage();
                 ProcessInfo {
                     pid,
+                    trend,
                     memory: counters
                         .and_then(|c| c.footprint)
                         .unwrap_or(Bytes(process.memory())),
@@ -141,20 +173,39 @@ impl Sampler {
                 }
             })
             .collect();
+        self.trends.finish(now);
         self.counters = next_counters;
         if probe_threads {
+            self.samples = Arc::new(samples_by_pid);
             self.threads.finish_pass(now);
             thread_alerts.sort_by_key(|alert| std::cmp::Reverse(alert.duration));
             self.thread_alerts = thread_alerts;
         }
 
+        self.interfaces.refresh(true);
+        let (received, sent) = self
+            .interfaces
+            .list()
+            .values()
+            .fold((0u64, 0u64), |(r, s), i| {
+                (
+                    r.saturating_add(i.received()),
+                    s.saturating_add(i.transmitted()),
+                )
+            });
         Snapshot {
+            received: throughput(received, elapsed),
+            sent: throughput(sent, elapsed),
+            power: platform::power(),
+            #[cfg(not(target_os = "macos"))]
+            memory_details: platform::memory_details(),
             memory: self.memory_stats(),
             cpu: self.cpu_stats(),
             gpu,
             processes,
             thread_alerts: self.thread_alerts.clone(),
             coverage,
+            threads: self.samples.clone(),
         }
     }
 
@@ -180,7 +231,10 @@ impl Sampler {
             swap_total: Bytes(self.system.total_swap()),
             swap_used: Bytes(self.system.used_swap()),
             breakdown,
+            #[cfg(target_os = "macos")]
             pressure: platform::memory_pressure(),
+            #[cfg(not(target_os = "macos"))]
+            pressure: super::snapshot::MemoryPressure::from_available(available, total),
         }
     }
 
@@ -239,6 +293,7 @@ struct ThreadTracker {
 }
 
 struct Track {
+    cpu_seconds: Option<f64>,
     state: ThreadRunState,
     state_since: Instant,
     hot_since: Option<Instant>,
@@ -255,7 +310,7 @@ impl ThreadTracker {
         &mut self,
         pid: Pid,
         process: &SharedString,
-        samples: &[ThreadSample],
+        samples: &mut [ThreadSample],
         now: Instant,
         alerts: &mut Vec<ThreadAlert>,
     ) {
@@ -265,10 +320,18 @@ impl ThreadTracker {
                 .entry((pid, sample.id))
                 .or_insert_with(|| Track {
                     state: sample.state,
+                    cpu_seconds: None,
                     state_since: now,
                     hot_since: None,
                     seen_at: now,
                 });
+            if let (Some(current), Some(previous)) = (sample.cpu_seconds, track.cpu_seconds) {
+                let elapsed = now.duration_since(track.seen_at).as_secs_f64();
+                if elapsed > 0.0 {
+                    sample.cpu = crate::units::Ratio::new((current - previous) / elapsed);
+                }
+            }
+            track.cpu_seconds = sample.cpu_seconds;
             track.seen_at = now;
             if track.state != sample.state {
                 track.state = sample.state;
@@ -324,6 +387,7 @@ mod tests {
             id: ThreadId(1),
             name: None,
             state,
+            cpu_seconds: None,
             cpu: Ratio::new(cpu),
         }
     }
@@ -333,15 +397,15 @@ mod tests {
         let mut tracker = ThreadTracker::default();
         let name: SharedString = "disk-hog".into();
         let start = Instant::now();
-        let blocked = [sample(ThreadRunState::Uninterruptible, 0.0)];
+        let mut blocked = [sample(ThreadRunState::Uninterruptible, 0.0)];
 
         let mut alerts = Vec::new();
-        tracker.observe(Pid(7), &name, &blocked, start, &mut alerts);
+        tracker.observe(Pid(7), &name, &mut blocked, start, &mut alerts);
         tracker.finish_pass(start);
         assert!(alerts.is_empty());
 
         let later = start + Duration::from_secs(4);
-        tracker.observe(Pid(7), &name, &blocked, later, &mut alerts);
+        tracker.observe(Pid(7), &name, &mut blocked, later, &mut alerts);
         tracker.finish_pass(later);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, ThreadAlertKind::Blocked);
@@ -358,7 +422,7 @@ mod tests {
             tracker.observe(
                 Pid(1),
                 &name,
-                &[sample(ThreadRunState::Running, cpu)],
+                &mut [sample(ThreadRunState::Running, cpu)],
                 now,
                 &mut alerts,
             );
@@ -431,7 +495,7 @@ mod tests {
         tracker.observe(
             Pid(1),
             &name,
-            &[sample(ThreadRunState::Waiting, 0.0)],
+            &mut [sample(ThreadRunState::Waiting, 0.0)],
             t0,
             &mut Vec::new(),
         );

@@ -165,7 +165,7 @@ pub fn is_elevated() -> bool {
 /// Starts Procmon again as administrator on the Recovery page; Windows shows
 /// its own consent prompt. Returns whether the new copy started.
 #[cfg(windows)]
-pub fn relaunch_elevated() -> bool {
+pub fn relaunch_elevated(page: crate::app::Page) -> bool {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -176,7 +176,7 @@ pub fn relaunch_elevated() -> bool {
     let (verb, file, parameters) = (
         wide("runas".as_ref()),
         wide(exe.as_os_str()),
-        wide("--page recovery".as_ref()),
+        wide(format!("--page {}", page.title()).as_ref()),
     );
     // SAFETY: NUL-terminated strings that outlive the call.
     let result = unsafe {
@@ -194,6 +194,6 @@ pub fn relaunch_elevated() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn relaunch_elevated() -> bool {
+pub fn relaunch_elevated(_page: crate::app::Page) -> bool {
     false
 }

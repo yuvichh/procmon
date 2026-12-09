@@ -1,8 +1,12 @@
 //! Connected hardware and loaded drivers.
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod model;
+#[cfg(windows)]
+mod windows;
 
 pub use model::{Device, DeviceClass, DeviceStatus, Driver, Inventory};
 
@@ -13,11 +17,12 @@ pub fn collect() -> Inventory {
     {
         macos::collect()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        Inventory {
-            errors: vec!["Device inventory is only implemented for macOS so far.".into()],
-            ..Inventory::default()
-        }
+        linux::collect()
+    }
+    #[cfg(windows)]
+    {
+        windows::collect()
     }
 }
