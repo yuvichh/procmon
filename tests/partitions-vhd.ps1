@@ -15,7 +15,9 @@ function Get-TestDisk {
 
 try {
     $commands = Join-Path $folder.FullName 'create.txt'
-    @("create vdisk file=`"$image`" maximum=512 type=expandable", 'attach vdisk') | Set-Content -Encoding Unicode $commands
+    # DiskPart reads scripts in the Windows ANSI code page. A UTF-16 BOM
+    # makes the first command unrecognizable and DiskPart prints its help.
+    @("create vdisk file=`"$image`" maximum=512 type=expandable", 'attach vdisk') | Set-Content -Encoding Default -LiteralPath $commands
     & "$env:SystemRoot\System32\diskpart.exe" /s $commands | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test image' }
     $d = Get-TestDisk

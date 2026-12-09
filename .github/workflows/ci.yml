@@ -31,6 +31,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Test partition workflow against a simulated disk
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/partitions.ps1
+
+      - name: Verify partition changes on a disposable VHDX
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/partitions-vhd.ps1
+
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -52,13 +62,3 @@ jobs:
 
       - name: Test
         run: cargo test --locked
-
-      - name: Test partition workflow against a simulated disk
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: ./tests/partitions.ps1
-
-      - name: Verify partition changes on a disposable VHDX
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: ./tests/partitions-vhd.ps1
