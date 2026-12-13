@@ -1,5 +1,7 @@
 mod browse;
 mod cleanup;
+#[cfg(windows)]
+mod installer;
 mod largest;
 #[cfg(windows)]
 mod partitions;
@@ -31,7 +33,9 @@ pub struct StoragePage {
     #[cfg(windows)]
     partitions: gpui_kit::Entity<partitions::Partitions>,
     #[cfg(windows)]
-    _partition_updates: gpui_kit::Subscription,
+    installer: gpui_kit::Entity<installer::Installer>,
+    #[cfg(windows)]
+    _layout_updates: [gpui_kit::Subscription; 2],
     volumes: Vec<Volume>,
     state: ScanState,
     /// Size of the treemap area in the last frame; drives the layout aspect ratio.
@@ -58,17 +62,26 @@ impl StoragePage {
         #[cfg(windows)]
         let partitions = cx.new(|cx| partitions::Partitions::new(_window, cx));
         #[cfg(windows)]
-        let partition_updates =
+        let installer = cx.new(|cx| installer::Installer::new(_window, cx));
+        #[cfg(windows)]
+        let layout_updates = [
             cx.subscribe(&partitions, |this, _, _: &partitions::LayoutChanged, cx| {
                 this.volumes = storage::list_volumes();
                 cx.notify();
-            });
+            }),
+            cx.subscribe(&installer, |this, _, _: &installer::LayoutChanged, cx| {
+                this.volumes = storage::list_volumes();
+                cx.notify();
+            }),
+        ];
         let mut page = Self {
             cleanup: cx.new(|_| cleanup::Cleanup::default()),
             #[cfg(windows)]
             partitions,
             #[cfg(windows)]
-            _partition_updates: partition_updates,
+            installer,
+            #[cfg(windows)]
+            _layout_updates: layout_updates,
             volumes: storage::list_volumes(),
             state: ScanState::Idle,
             treemap_bounds: Rc::default(),
@@ -546,7 +559,9 @@ impl Render for StoragePage {
             .child(volumes)
             .child(self.cleanup.clone());
         #[cfg(windows)]
-        let body = body.child(self.partitions.clone());
+        let body = body
+            .child(self.partitions.clone())
+            .child(self.installer.clone());
         page_scroll("storage-page").child(
             body.child(
                 div()
