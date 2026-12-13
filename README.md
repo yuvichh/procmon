@@ -11,7 +11,7 @@ A small system monitor for your computer.
 - **Activity:** CPU use, and any process that is stuck, spinning, or eating the CPU, with a button to fix it.
 - **Process details:** click any process to quit, force quit or pause it, and to see every thread. Blocked threads come first. Read stacks shows what each thread is waiting on.
 - **Graphics:** how busy the GPU is, and which apps are using it. A short benchmark measures the GPU in real units, trillions of operations per second and gigabytes per second. Run it for a minute to see whether the GPU slows down as it heats up.
-- **Storage:** what is filling your disk, shown as boxes you can click into. Review old caches, logs and temporary files here. On Windows, Storage can also prepare space for a second operating system.
+- **Storage:** what is filling your disk, shown as boxes you can click into. Review old caches, logs and temporary files here. On Windows, Storage can also make room for a second operating system and start its installer from an `.iso`, with no USB drive.
 - **Recovery:** brings back deleted photos, videos, music and documents from memory cards, USB drives and external disks. Files deleted from FAT and exFAT drives come back with their names and folders. Procmon also searches the whole disk for files by their contents, so it finds them even after a card was formatted. You can preview each file before saving it to another disk. Nothing on the disk being recovered is changed.
 - **Devices:** connected hardware, and whether its drivers are running.
 
@@ -55,7 +55,7 @@ make linux     # Linux: build a .tar.xz in dist/
 | Power | Battery details, per-process energy and sleep assertions | Battery supply and systemd inhibitors | Battery/AC status and Windows power requests |
 | Devices and drivers | Hardware, kernel and system extensions | sysfs devices and loaded kernel modules | Present Plug and Play devices and running system drivers |
 | GPU load and benchmark | Metal | Vulkan | Direct3D 11 |
-| Storage | Treemap, cleanup and Trash | Treemap, per-user cleanup and desktop Trash | Treemap, per-user cleanup, Recycle Bin and partition preparation |
+| Storage | Treemap, cleanup and Trash | Treemap, per-user cleanup and desktop Trash | Treemap, per-user cleanup, Recycle Bin, partition preparation and starting an installer from an ISO |
 | Recovery | FAT/exFAT names, signatures and native previews | Same recovery engine features with Linux disk access | Same recovery engine features with Windows disk access |
 
 On Linux and Windows, the memory pressure estimate uses available physical RAM. It becomes elevated below 15% and critical below 5%. The Memory page lists high-memory processes that averaged under 3% of a core for a minute. Inspect a process before deciding whether to quit it.
@@ -64,11 +64,18 @@ Linux stack visibility depends on kernel permissions. Windows can ask an applica
 
 Recovery includes built-in previews for common images and embedded JPEGs from supported camera raw files. For additional previews on Linux and Windows, Procmon can use FFmpeg for video frames and HEIC/AVIF, FFplay for audio and video playback, and Poppler’s `pdftoppm` for PDFs. These tools read a pipe from the recovery source. Codec support and streaming layout determine which files can be previewed. Elevated sessions use system-installed decoders.
 
-## Prepare Windows for dual boot
+## Install Linux beside Windows without a USB drive
 
-1. Open **Storage → Prepare space for dual boot → Open Storage as Administrator**.
-2. Choose **Inspect disks**. Each target shows its disk number, drive or unallocated space, and the maximum size available in MiB.
-3. To make room for a Linux installer, enter the amount to free and choose **Shrink volume** on the desired NTFS drive. Leave the resulting space unallocated and select it in the installer. If you already have unallocated space and want a partition, choose **Create partition** on that disk. This creates an unformatted GPT data partition.
-4. Review the disk and size in the confirmation. Back up important files and keep your BitLocker recovery key available before applying a layout change.
+1. Download the installer `.iso` of the Linux distribution you want.
+2. Open **Storage → Install from an ISO without a USB drive → Open Storage as Administrator**, then **Choose ISO…**.
+3. Enter how much space the new system should get, and choose **Shrink and add installer** on the drive to take it from. Procmon shrinks that drive, copies the installer into two small partitions beside it and leaves the rest unallocated. If the disk already has unallocated space, choose **Add installer here** instead.
+4. Choose **Restart into the installer**. In the installer, install into the unallocated space on that disk.
+5. Back in Windows, **Remove installer…** deletes the two partitions and the boot entry.
 
-The in-app workflow supports healthy, writable GPT disks. Windows supplies the supported shrink limit, which can be smaller than the free space shown in Explorer. The page also opens Windows Disk Management for MBR disks, formatting and drive-letter assignment. OS installation and bootloader setup belong to the installer. [Microsoft’s Disk Management guide](https://support.microsoft.com/en-us/windows/experience/storage-filemanagement/disk-management-in-windows)
+Back up important files and keep your BitLocker recovery key at hand before you start. This needs a computer that starts through UEFI and a healthy GPT disk. Procmon shows the exact disk and sizes for you to confirm, and checks the copy by reading it back.
+
+The installer starts once, on the next restart. If Windows starts instead, choose **Procmon installer** in your computer's boot menu, or in Windows under **Settings → System → Recovery → Advanced startup → Use a device**.
+
+This works with images that look for their files on any disk. Debian's standard installer only looks on CD and USB drives, so use Debian's live image. Windows installer images are not supported.
+
+Storage can also only make room: **Prepare space for dual boot** shrinks an NTFS drive and leaves the space unallocated, or creates an unformatted partition in space that is already free. For MBR disks, formatting and drive letters, it opens Windows Disk Management. [Microsoft’s Disk Management guide](https://support.microsoft.com/en-us/windows/experience/storage-filemanagement/disk-management-in-windows)
