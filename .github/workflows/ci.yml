@@ -62,3 +62,8 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+      - name: Start an installer from a disposable VHDX
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/installer-vhd.ps1
