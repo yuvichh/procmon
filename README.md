@@ -69,13 +69,13 @@ Recovery includes built-in previews for common images and embedded JPEGs from su
 1. Download the installer `.iso` of the Linux distribution you want.
 2. Open **Storage → Install from an ISO without a USB drive → Open Storage as Administrator**, then **Choose ISO…**.
 3. Enter how much space the new system should get, and choose **Shrink and add installer** on the drive to take it from. Procmon shrinks that drive, copies the installer into two small partitions beside it and leaves the rest unallocated. If the disk already has unallocated space, choose **Add installer here** instead.
-4. Choose **Restart into the installer**. In the installer, install into the unallocated space on that disk.
+4. Choose **Restart into the installer**. In the installer, install into the unallocated space on that disk. Do not pick an option that erases the whole disk: that removes Windows.
 5. Back in Windows, **Remove installer…** deletes the two partitions and the boot entry.
 
 Back up important files and keep your BitLocker recovery key at hand before you start. This needs a computer that starts through UEFI and a healthy GPT disk. Procmon shows the exact disk and sizes for you to confirm, and checks the copy by reading it back.
 
 The installer starts once, on the next restart. If Windows starts instead, choose **Procmon installer** in your computer's boot menu, or in Windows under **Settings → System → Recovery → Advanced startup → Use a device**.
 
-This works with images that look for their files on any disk. Debian's standard installer only looks on CD and USB drives, so use Debian's live image. Windows installer images are not supported.
+Ubuntu, Fedora, Arch and Alpine images start this way. Debian's standard installer only looks for its files on CD and USB drives, so it stops soon after it starts. Windows installer images are not supported.
 
 Storage can also only make room: **Prepare space for dual boot** shrinks an NTFS drive and leaves the space unallocated, or creates an unformatted partition in space that is already free. For MBR disks, formatting and drive letters, it opens Windows Disk Management. [Microsoft’s Disk Management guide](https://support.microsoft.com/en-us/windows/experience/storage-filemanagement/disk-management-in-windows)

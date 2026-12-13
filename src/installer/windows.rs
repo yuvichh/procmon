@@ -88,7 +88,7 @@ impl Plan {
             };
             format!("{err} {undone}{freed}")
         })?;
-        Ok("The installer is ready and starts on the next restart. In the installer, choose the unallocated space on this disk.".into())
+        Ok("The installer is ready and starts on the next restart. In the installer, use the unallocated space on this disk. Do not let it erase the whole disk: that removes Windows.".into())
     }
 
     fn fill(&self, made: &Made, progress: &Progress) -> Result<(), String> {

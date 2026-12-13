@@ -53,12 +53,12 @@ impl Image {
     /// A warning for images known not to finish installing this way.
     pub fn caution(&self) -> Option<&'static str> {
         // Debian's installer images are labelled "Debian 13.8.0 amd64 n";
-        // its live images, which do work, "d-live 13.8.0 gn amd64".
+        // its live images, which start differently, "d-live 13.8.0 gn amd64".
         self.label
             .as_deref()
             .is_some_and(|label| label.starts_with("Debian "))
             .then_some(
-                "Debian's standard installer looks for its files on CD and USB drives only, so it stops soon after starting from a disk. Debian's live image works.",
+                "Debian's standard installer looks for its files on CD and USB drives only, so it stops soon after starting from a disk.",
             )
     }
 
