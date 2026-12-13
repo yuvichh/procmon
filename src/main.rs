@@ -4,6 +4,8 @@ mod assets;
 mod cli;
 mod devices;
 mod gpu;
+#[cfg(any(windows, test))]
+mod installer;
 mod recovery;
 mod settings;
 mod storage;

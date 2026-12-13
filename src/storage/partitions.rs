@@ -25,15 +25,43 @@ impl Target {
     }
 
     pub fn action(&self) -> &'static str {
-        if self.volume.is_empty() {
-            "Create partition"
-        } else {
+        if self.is_volume() {
             "Shrink volume"
+        } else {
+            "Create partition"
         }
     }
 
     pub fn max_mib(&self) -> u64 {
         self.max / MIB
+    }
+
+    /// Bytes that can be freed from the volume, or that are already free.
+    pub fn max_bytes(&self) -> u64 {
+        self.max
+    }
+
+    /// Whether this is a volume to shrink, rather than unallocated space.
+    pub fn is_volume(&self) -> bool {
+        !self.volume.is_empty()
+    }
+
+    /// `C:` for a volume.
+    pub fn volume(&self) -> String {
+        format!("{}:", self.volume)
+    }
+
+    /// What the script checks against the live disk before changing it.
+    #[cfg(windows)]
+    pub fn identity(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("PROCMON_DISK_NUMBER", self.disk.to_string()),
+            ("PROCMON_DISK_GUID", self.guid.clone()),
+            ("PROCMON_PART_GUID", self.partition.clone()),
+            ("PROCMON_VOLUME", self.volume.clone()),
+            ("PROCMON_OFFSET", self.offset.to_string()),
+            ("PROCMON_ORIGINAL", self.original.to_string()),
+        ]
     }
 
     pub fn plan(&self, input: &str) -> Result<Plan, String> {
@@ -71,37 +99,25 @@ impl Plan {
 
     #[cfg(windows)]
     pub fn apply(&self) -> Result<String, String> {
-        let t = &self.target;
-        crate::windows_shell::run(
-            include_str!("partition.ps1"),
-            &[
-                (
-                    "PROCMON_OPERATION",
-                    if t.volume.is_empty() {
-                        "create"
-                    } else {
-                        "shrink"
-                    }
-                    .into(),
-                ),
-                ("PROCMON_DISK_NUMBER", t.disk.to_string()),
-                ("PROCMON_DISK_GUID", t.guid.clone()),
-                ("PROCMON_PART_GUID", t.partition.clone()),
-                ("PROCMON_VOLUME", t.volume.clone()),
-                ("PROCMON_OFFSET", t.offset.to_string()),
-                ("PROCMON_ORIGINAL", t.original.to_string()),
-                ("PROCMON_BYTES", (self.mib * MIB).to_string()),
-            ],
-        )
+        let operation = if self.target.is_volume() {
+            "shrink"
+        } else {
+            "create"
+        };
+        let mut values = self.target.identity();
+        values.push(("PROCMON_OPERATION", operation.into()));
+        values.push(("PROCMON_BYTES", (self.mib * MIB).to_string()));
+        crate::windows_shell::run(SCRIPT, &values)
     }
 }
 
+/// Every disk layout change goes through this one script.
+#[cfg(windows)]
+pub const SCRIPT: &str = include_str!("partition.ps1");
+
 #[cfg(windows)]
 pub fn list() -> Result<Vec<Target>, String> {
-    let json = crate::windows_shell::run(
-        include_str!("partition.ps1"),
-        &[("PROCMON_OPERATION", "list".into())],
-    )?;
+    let json = crate::windows_shell::run(SCRIPT, &[("PROCMON_OPERATION", "list".into())])?;
     serde_json::from_str(&json).map_err(|e| format!("Couldn't read the Windows disk layout: {e}"))
 }
 
