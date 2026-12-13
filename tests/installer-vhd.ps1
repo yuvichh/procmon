@@ -19,7 +19,9 @@ function Test-Rust($name) {
     & cargo test --locked $name -- --ignored --nocapture
     if ($LASTEXITCODE -ne 0) { throw "The Rust test $name failed." }
 }
-function Typed($type) { @(Get-TestDisk | Get-Partition | Where-Object GptType -eq $type) }
+# Windows PowerShell gives a lone partition object no Count, so callers wrap
+# the result in @().
+function Typed($type) { Get-TestDisk | Get-Partition | Where-Object { ([string]$_.GptType).Trim('{}') -eq $type.Trim('{}') } }
 
 try {
     $commands = Join-Path $folder.FullName 'create.txt'
@@ -60,8 +62,8 @@ try {
         }
         $env:PROCMON_OPERATION = 'stage'
         $made = & $script | ConvertFrom-Json
-        $loader = Typed $loaderType
-        $media = Typed $mediaType
+        $loader = @(Typed $loaderType)
+        $media = @(Typed $mediaType)
         if ($loader.Count -ne 1 -or $media.Count -ne 1) { throw "$path did not create both installer partitions" }
         if ($loader[0].Size -ne 1MB -or $media[0].Size -ne 2MB -or $media[0].Offset -ne $loader[0].Offset + 1MB) { throw "$path created partitions of the wrong shape" }
         if ($made.disk -ne $number -or $made.loader -ne $loader[0].Guid -or $made.media -ne $media[0].Guid) { throw "$path reported the wrong partitions" }
@@ -77,7 +79,7 @@ try {
         if ($found.count -ne 2 -or $found.bytes -ne 3MB -or $found.disk -ne $number) { throw 'Installer not reported after staging' }
         $env:PROCMON_OPERATION = 'unstage'
         & $script
-        if ((Typed $loaderType).Count + (Typed $mediaType).Count -ne 0) { throw 'Installer partitions were not removed' }
+        if (@(Typed $loaderType).Count + @(Typed $mediaType).Count -ne 0) { throw 'Installer partitions were not removed' }
         "Staged and removed an installer through $path."
     }
     "New-Partition accepted Procmon's partition types: $global:ProcmonDirect"
