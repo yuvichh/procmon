@@ -15,6 +15,7 @@ mod copy;
 mod fat;
 mod gpt;
 mod image;
+mod iso;
 mod plan;
 #[cfg(windows)]
 mod windows;
@@ -98,22 +99,27 @@ pub fn write(
     let loader_region = region(&loader, image.efi.length, "loader")?;
     let media_region = region(&media, image.size, "installer")?;
 
-    let source = std::fs::File::open(&image.path).map_err(WriteError::Image)?;
+    let file = std::fs::File::open(&image.path).map_err(WriteError::Image)?;
     let whole = image::Extent {
         offset: 0,
         length: image.size,
     };
+    let media_source = copy::Source::File(&file, whole);
+    let loader_source = match &image.loader {
+        Some(bytes) => copy::Source::Memory(bytes),
+        None => copy::Source::File(&file, image.efi),
+    };
     progress.begin(Stage::Copying, image.size + image.efi.length);
     // The loader goes last: until it is complete nothing can start a
     // half-copied installer.
-    copy::copy(&source, whole, &media_region, sector, progress)?;
-    copy::copy(&source, image.efi, &loader_region, sector, progress)?;
+    copy::copy(&media_source, &media_region, sector, progress)?;
+    copy::copy(&loader_source, &loader_region, sector, progress)?;
     // Not every disk takes a flush through its raw handle. Reading the copy
     // back is what proves it, and Windows empties its caches on restart.
     disk.flush().ok();
     progress.begin(Stage::Checking, image.size + image.efi.length);
-    copy::verify(&source, whole, &media_region, sector, progress)?;
-    copy::verify(&source, image.efi, &loader_region, sector, progress)?;
+    copy::verify(&media_source, &media_region, sector, progress)?;
+    copy::verify(&loader_source, &loader_region, sector, progress)?;
     Ok(boot::Partition {
         number: loader.number,
         start: loader.first,

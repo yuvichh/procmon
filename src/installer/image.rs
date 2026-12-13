@@ -3,9 +3,10 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::copy::Blocks as _;
-use super::fat;
+use super::{fat, iso};
 
 pub const MIB: u64 = 1024 * 1024;
 
@@ -33,6 +34,12 @@ pub struct Image {
     pub label: Option<String>,
     /// The FAT image holding the UEFI loader.
     pub efi: Extent,
+    /// That boot image with a boot menu of Procmon's added, for images that
+    /// need a boot option to behave on an internal disk.
+    pub loader: Option<Arc<Vec<u8>>>,
+    /// The live system will make a partition of its own in free space, and
+    /// Procmon could not add the option that stops it.
+    pub(super) claims_space: bool,
 }
 
 impl Image {
@@ -50,16 +57,22 @@ impl Image {
         )
     }
 
-    /// A warning for images known not to finish installing this way.
+    /// A warning for images known not to install smoothly this way.
     pub fn caution(&self) -> Option<&'static str> {
         // Debian's installer images are labelled "Debian 13.8.0 amd64 n";
         // its live images, which start differently, "d-live 13.8.0 gn amd64".
-        self.label
+        if self
+            .label
             .as_deref()
             .is_some_and(|label| label.starts_with("Debian "))
-            .then_some(
+        {
+            return Some(
                 "Debian's standard installer looks for its files on CD and USB drives only, so it stops soon after starting from a disk.",
-            )
+            );
+        }
+        self.claims_space.then_some(
+            "This image's live system makes a partition of its own in the free space when it starts from a disk. Its installer may then only offer to erase the disk: choose manual installation there and use that partition.",
+        )
     }
 
     /// Disk space both partitions take.
@@ -128,12 +141,77 @@ pub fn inspect(path: &Path, loader: &str) -> Result<Image, String> {
         .ok_or_else(|| {
             format!("This image has no UEFI loader for this computer (EFI/BOOT/{loader}).")
         })?;
+    let label = (!label.is_empty()).then_some(label);
+    let live = iso::find(&file, &["casper"]).is_some_and(|found| found.folder);
+    let loader = label
+        .as_deref()
+        .filter(|_| live)
+        .and_then(|label| menu(&file, label))
+        .and_then(|menu| with_menu(&file, efi, &menu))
+        .map(Arc::new);
     Ok(Image {
         path: path.to_path_buf(),
         size,
-        label: (!label.is_empty()).then_some(label),
+        label,
         efi,
+        claims_space: live && loader.is_none(),
+        loader,
     })
+}
+
+/// Ubuntu and the systems built on it start a live system called casper.
+/// Started from a drive with free space, it takes that space for a
+/// partition of its own, as it would on a USB stick. Here that is the space
+/// left for the new system, and the installer then no longer offers to
+/// install beside what is on the disk. This option turns that off.
+const KEEP_FREE_SPACE: &str = "nopersistent";
+
+/// Boot images larger than this are copied as they are.
+const MENU_LIMIT: u64 = 64 * MIB;
+
+/// The image's own GRUB menu with [`KEEP_FREE_SPACE`] added to every entry
+/// that starts the live system. `None` when the image has no such menu.
+fn menu(file: &File, label: &str) -> Option<String> {
+    if label.contains('\'') {
+        return None;
+    }
+    let found = iso::find(file, &["boot", "grub", "grub.cfg"]).filter(|found| !found.folder)?;
+    let original = String::from_utf8(iso::read(file, &found, 256 * 1024)?).ok()?;
+    // The loader looks for its menu on its own partition first. This one
+    // points it at the installer partition, then continues as the original.
+    let mut menu =
+        format!("search --no-floppy --set=root --label '{label}'\nset prefix=($root)/boot/grub\n");
+    let mut changed = false;
+    for line in original.lines() {
+        let command = line.trim_start();
+        let starts_live = ["linux ", "linux\t", "linuxefi "]
+            .iter()
+            .any(|word| command.starts_with(word))
+            && line.contains("/casper/")
+            && !line.contains(KEEP_FREE_SPACE);
+        match (starts_live, line.find(" ---")) {
+            // Options after the dashes are also kept for the installed system.
+            (true, Some(at)) => {
+                menu.push_str(&format!("{} {KEEP_FREE_SPACE}{}", &line[..at], &line[at..]));
+            }
+            (true, None) => menu.push_str(&format!("{line} {KEEP_FREE_SPACE}")),
+            (false, _) => menu.push_str(line),
+        }
+        changed |= starts_live;
+        menu.push('\n');
+    }
+    changed.then_some(menu)
+}
+
+/// The boot image with `menu` added where GRUB looks first.
+fn with_menu(file: &File, efi: Extent, menu: &str) -> Option<Vec<u8>> {
+    if efi.length > MENU_LIMIT {
+        return None;
+    }
+    let mut bytes = vec![0u8; efi.length as usize];
+    file.read_at(efi.offset, &mut bytes).ok()?;
+    fat::add_file(&mut bytes, &["BOOT", "GRUB", "GRUB.CFG"], menu.as_bytes())?;
+    Some(bytes)
 }
 
 /// Where the image says its boot image is: `(offset, length when stated)`.
@@ -207,8 +285,9 @@ fn boot_image(
     if offset == 0 || offset >= size {
         return None;
     }
-    let volume = fat::Volume::open(file, offset)?;
-    if !volume.has_file(&["EFI", "BOOT", loader]) {
+    let source = fat::InFile(file, offset);
+    let volume = fat::Volume::open(&source)?;
+    if !volume.has_file(&source, &["EFI", "BOOT", loader]) {
         return None;
     }
     // The partition tables may round the image up; the file system is what

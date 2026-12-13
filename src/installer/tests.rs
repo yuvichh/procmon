@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::copy::{Blocks, Progress, Stage};
 use super::image::{Image, MIB, inspect};
 use super::plan::{Plan, room};
-use super::{LOADER_TYPE, MEDIA_TYPE, WriteError, boot, gpt, write};
+use super::{LOADER_TYPE, MEDIA_TYPE, WriteError, boot, fat, gpt, write};
 use crate::storage::partitions::Target;
 
 const SECTOR: usize = 512;
@@ -133,6 +133,28 @@ enum Table {
 /// tables in the first blocks, ISO 9660 descriptors from block 16, a boot
 /// catalog, the boot image, then the installer's files.
 fn installer_image(table: Table, loader: &str) -> Vec<u8> {
+    live_image(table, loader, None)
+}
+
+/// The menu an Ubuntu image carries, and what Procmon makes of it.
+const UBUNTU_MENU: &str = "set timeout=30\nmenuentry \"Try or Install Ubuntu\" {\n\tlinux\t/casper/vmlinuz  --- quiet splash\n\tinitrd\t/casper/initrd\n}\nmenuentry \"Old style\" {\n    linux /casper/vmlinuz boot=casper quiet\n}\nmenuentry 'UEFI Firmware Settings' {\n\tfwsetup\n}\n";
+const PROCMON_MENU: &str = "search --no-floppy --set=root --label 'PROCMON TEST'\nset prefix=($root)/boot/grub\nset timeout=30\nmenuentry \"Try or Install Ubuntu\" {\n\tlinux\t/casper/vmlinuz  nopersistent --- quiet splash\n\tinitrd\t/casper/initrd\n}\nmenuentry \"Old style\" {\n    linux /casper/vmlinuz boot=casper quiet nopersistent\n}\nmenuentry 'UEFI Firmware Settings' {\n\tfwsetup\n}\n";
+
+/// One ISO 9660 directory entry.
+fn iso_entry(name: &[u8], block: u32, length: u32, folder: bool) -> Vec<u8> {
+    let mut entry = vec![0u8; (33 + name.len()).next_multiple_of(2)];
+    entry[0] = entry.len() as u8;
+    entry[2..6].copy_from_slice(&block.to_le_bytes());
+    entry[10..14].copy_from_slice(&length.to_le_bytes());
+    entry[25] = if folder { 2 } else { 0 };
+    entry[32] = name.len() as u8;
+    entry[33..33 + name.len()].copy_from_slice(name);
+    entry
+}
+
+/// An installer image; with `menu`, one that has a `casper` folder and
+/// that GRUB menu in `boot/grub/grub.cfg`, as Ubuntu's images do.
+fn live_image(table: Table, loader: &str, menu: Option<&str>) -> Vec<u8> {
     let efi_sector = (EFI_BLOCK * BLOCK / SECTOR) as u32;
     let efi_sectors = (EFI_BYTES / SECTOR) as u32;
     let mut image = vec![0u8; (EFI_BLOCK + 8) * BLOCK + EFI_BYTES];
@@ -192,6 +214,52 @@ fn installer_image(table: Table, loader: &str) -> Vec<u8> {
     put(&mut image, catalog + 96, &[0x88]);
     put(&mut image, catalog + 104, &(EFI_BLOCK as u32).to_le_bytes());
     put(&mut image, EFI_BLOCK * BLOCK, &boot_image(loader));
+    if let Some(menu) = menu {
+        // Folders in the blocks after the boot image: the root, boot,
+        // boot/grub and casper, then the menu itself.
+        let first = (EFI_BLOCK + EFI_BYTES / BLOCK) as u32;
+        let (root, boot, grub, casper, file) = (first, first + 1, first + 2, first + 3, first + 4);
+        image[first as usize * BLOCK..].fill(0);
+        let folder = |own: u32, above: u32, entries: &[Vec<u8>]| {
+            let mut bytes = iso_entry(&[0], own, BLOCK as u32, true);
+            bytes.extend(iso_entry(&[1], above, BLOCK as u32, true));
+            bytes.extend(entries.concat());
+            bytes
+        };
+        let size = BLOCK as u32;
+        put(
+            &mut image,
+            descriptor + 156,
+            &iso_entry(&[0], root, size, true)[..34],
+        );
+        let entries = [
+            iso_entry(b"BOOT", boot, size, true),
+            iso_entry(b"CASPER", casper, size, true),
+        ];
+        put(
+            &mut image,
+            root as usize * BLOCK,
+            &folder(root, root, &entries),
+        );
+        let entries = [iso_entry(b"GRUB", grub, size, true)];
+        put(
+            &mut image,
+            boot as usize * BLOCK,
+            &folder(boot, root, &entries),
+        );
+        let entries = [iso_entry(b"GRUB.CFG;1", file, menu.len() as u32, false)];
+        put(
+            &mut image,
+            grub as usize * BLOCK,
+            &folder(grub, boot, &entries),
+        );
+        put(
+            &mut image,
+            casper as usize * BLOCK,
+            &folder(casper, root, &[]),
+        );
+        put(&mut image, file as usize * BLOCK, menu.as_bytes());
+    }
     image
 }
 
@@ -243,6 +311,162 @@ fn says_why_an_image_cannot_be_started() {
     let mut broken = hybrid;
     broken[EFI_BLOCK * BLOCK] = 0;
     assert!(reason(&broken, "BOOTX64.EFI").contains("no UEFI loader"));
+}
+
+#[test]
+fn gives_ubuntu_style_images_a_menu_that_keeps_free_space() {
+    let file = Scratch::new(&live_image(Table::Gpt, "BOOTX64.EFI", Some(UBUNTU_MENU)));
+    let image = inspect(&file.0, "BOOTX64.EFI").unwrap();
+    assert_eq!(image.caution(), None);
+    let loader = image.loader.clone().expect("a boot image with a menu");
+    assert_eq!(loader.len() as u64, image.efi.length);
+    let volume = fat::Volume::open(&loader[..]).unwrap();
+    let menu = volume.file(&loader[..], &["BOOT", "GRUB", "GRUB.CFG"]);
+    assert_eq!(menu.as_deref(), Some(PROCMON_MENU.as_bytes()));
+    // The loader itself is still there, and nothing else changed size.
+    assert_eq!(
+        volume
+            .file(&loader[..], &["EFI", "BOOT", "BOOTX64.EFI"])
+            .as_deref(),
+        Some(&b"MZ\x90\x00"[..])
+    );
+
+    // That boot image, not the one in the file, is what reaches the disk.
+    let target = disk(LOADER_TYPE, MEDIA_TYPE, 4096);
+    write(
+        &image,
+        &target.open(),
+        512,
+        LOADER_ID,
+        MEDIA_ID,
+        &Progress::default(),
+    )
+    .unwrap();
+    let after = fs::read(&target.0).unwrap();
+    let start = (LOADER * 512) as usize;
+    assert_eq!(after[start..start + loader.len()], loader[..]);
+
+    // A menu that never starts the live system gives nothing to change, so
+    // the person is told what the live system will do.
+    let plain = "menuentry 'Memory test' {\n\tlinux /boot/memtest\n}\n";
+    let file = Scratch::new(&live_image(Table::Gpt, "BOOTX64.EFI", Some(plain)));
+    let image = inspect(&file.0, "BOOTX64.EFI").unwrap();
+    assert_eq!(image.loader, None);
+    assert!(image.caution().unwrap().contains("partition of its own"));
+}
+
+/// An empty FAT file system of `sectors` 512-byte sectors, one per cluster:
+/// FAT12, FAT16 or FAT32 by how many clusters that makes.
+fn blank_fat(sectors: u32) -> Vec<u8> {
+    let mut image = vec![0u8; sectors as usize * SECTOR];
+    let wide = sectors >= 70_000;
+    let (reserved, root_entries) = if wide { (32u32, 0u32) } else { (1, 32) };
+    let width = if wide {
+        4
+    } else if sectors >= 5000 {
+        2
+    } else {
+        3
+    };
+    // Twice the entries' bytes for FAT12, which packs two in three bytes.
+    let table_sectors = (sectors * width)
+        .div_ceil(if width == 3 { 2 } else { 1 })
+        .div_ceil(512)
+        + 1;
+    put(&mut image, 0, &[0xEB, 0x3C, 0x90]);
+    put(&mut image, 11, &512u16.to_le_bytes());
+    image[13] = 1;
+    put(&mut image, 14, &(reserved as u16).to_le_bytes());
+    image[16] = 2;
+    put(&mut image, 17, &(root_entries as u16).to_le_bytes());
+    put(&mut image, 32, &sectors.to_le_bytes());
+    put(&mut image, 510, &[0x55, 0xAA]);
+    let table = reserved as usize * SECTOR;
+    for copy in 0..2 {
+        let at = table + copy * table_sectors as usize * SECTOR;
+        if wide {
+            // Media, end-of-chain, and the root folder's one cluster.
+            put(
+                &mut image,
+                at,
+                &[
+                    0xF8, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F,
+                ],
+            );
+        } else if width == 2 {
+            put(&mut image, at, &[0xF8, 0xFF, 0xFF, 0xFF]);
+        } else {
+            put(&mut image, at, &[0xF8, 0xFF, 0xFF]);
+        }
+    }
+    if wide {
+        put(&mut image, 36, &table_sectors.to_le_bytes());
+        put(&mut image, 44, &2u32.to_le_bytes());
+        put(&mut image, 48, &1u16.to_le_bytes());
+        put(&mut image, SECTOR, b"RRaA");
+        put(&mut image, SECTOR + 484, b"rrAa");
+        put(&mut image, SECTOR + 488, &12345u32.to_le_bytes());
+    } else {
+        put(&mut image, 22, &(table_sectors as u16).to_le_bytes());
+    }
+    image
+}
+
+#[test]
+fn adds_files_to_every_kind_of_fat() {
+    // FAT12, FAT16 and FAT32.
+    for sectors in [4000, 20_000, 80_000] {
+        let mut image = blank_fat(sectors);
+        let long: Vec<u8> = (0..3000u32).map(|n| (n % 251) as u8).collect();
+        fat::add_file(&mut image, &["EFI", "BOOT", "BOOTX64.EFI"], b"MZ").unwrap();
+        fat::add_file(&mut image, &["BOOT", "GRUB", "GRUB.CFG"], &long).unwrap();
+        // More entries than one cluster of a folder holds.
+        for number in 0..40 {
+            let name = format!("FILE{number}.TXT");
+            fat::add_file(&mut image, &["BOOT", "GRUB", &name], name.as_bytes()).unwrap();
+        }
+        let volume = fat::Volume::open(&image[..]).unwrap();
+        let read = |path: &[&str]| volume.file(&image[..], path);
+        assert_eq!(
+            read(&["EFI", "BOOT", "BOOTX64.EFI"]).as_deref(),
+            Some(&b"MZ"[..])
+        );
+        assert_eq!(read(&["BOOT", "GRUB", "GRUB.CFG"]), Some(long.clone()));
+        assert_eq!(
+            read(&["BOOT", "GRUB", "FILE39.TXT"]).as_deref(),
+            Some(&b"FILE39.TXT"[..])
+        );
+        assert!(volume.has_file(&image[..], &["boot", "grub", "grub.cfg"]));
+        assert!(!volume.has_file(&image[..], &["BOOT", "GRUB", "MISSING.CFG"]));
+        // Both copies of the allocation table agree.
+        let reserved = u16::from_le_bytes([image[14], image[15]]) as usize * SECTOR;
+        let length = match u16::from_le_bytes([image[22], image[23]]) {
+            0 => u32::from_le_bytes(image[36..40].try_into().unwrap()) as usize,
+            small => small as usize,
+        } * SECTOR;
+        assert_eq!(
+            image[reserved..reserved + length],
+            image[reserved + length..reserved + 2 * length]
+        );
+        if sectors == 80_000 {
+            // The stale free-cluster hint was withdrawn.
+            assert_eq!(image[SECTOR + 488..SECTOR + 492], [0xFF; 4]);
+        }
+        // What is already there is left alone, and so is a file in the way.
+        assert!(fat::add_file(&mut image.clone(), &["BOOT", "GRUB", "GRUB.CFG"], b"x").is_none());
+        assert!(
+            fat::add_file(&mut image.clone(), &["BOOT", "GRUB", "GRUB.CFG", "A"], b"x").is_none()
+        );
+    }
+    // No room: a file larger than the file system.
+    let mut image = blank_fat(4000);
+    assert!(fat::add_file(&mut image, &["BIG.BIN"], &vec![1u8; 4000 * SECTOR]).is_none());
+    // And a full fixed root folder.
+    let mut image = blank_fat(4000);
+    for number in 0..32 {
+        fat::add_file(&mut image, &[&format!("ROOT{number}")], b"").unwrap();
+    }
+    assert!(fat::add_file(&mut image, &["ONE.TOO"], b"").is_none());
 }
 
 const FILL: u8 = 0xA5;
@@ -534,6 +758,22 @@ fn lab_writes_a_fixture() {
     fs::write(path, installer_image(Table::Gpt, &loader)).expect("the fixture");
 }
 
+/// Adds a menu file to the FAT image at `PROCMON_LAB_FAT`, in place, so
+/// other tools can check the result.
+#[test]
+#[ignore = "changes the file PROCMON_LAB_FAT names"]
+fn lab_adds_a_file() {
+    let path = std::env::var("PROCMON_LAB_FAT").expect("PROCMON_LAB_FAT");
+    let mut image = fs::read(&path).expect("a FAT image");
+    fat::add_file(
+        &mut image,
+        &["BOOT", "GRUB", "GRUB.CFG"],
+        PROCMON_MENU.as_bytes(),
+    )
+    .expect("room for the file");
+    fs::write(path, image).expect("the changed image");
+}
+
 /// Copies a real installer image into a real disk or disk image whose
 /// partitions of Procmon's types already exist, then prints the boot entry:
 ///
@@ -554,6 +794,14 @@ fn lab_copies_a_real_image() {
         image.efi.offset,
         image.efi.length
     );
+    println!(
+        "menu added: {}, caution: {:?}",
+        image.loader.is_some(),
+        image.caution()
+    );
+    if let (Some(loader), Ok(path)) = (&image.loader, std::env::var("PROCMON_LAB_LOADER_OUT")) {
+        fs::write(path, &loader[..]).expect("the boot image");
+    }
     let Ok(target) = std::env::var("PROCMON_LAB_DISK") else {
         return;
     };

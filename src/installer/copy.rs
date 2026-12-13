@@ -60,6 +60,32 @@ impl Blocks for File {
     }
 }
 
+/// What is copied: part of the image file, or bytes prepared in memory.
+pub enum Source<'a> {
+    File(&'a File, Extent),
+    Memory(&'a [u8]),
+}
+
+impl Source<'_> {
+    fn length(&self) -> u64 {
+        match self {
+            Source::File(_, extent) => extent.length,
+            Source::Memory(bytes) => bytes.len() as u64,
+        }
+    }
+
+    fn read(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        match self {
+            Source::File(file, extent) => file.read_at(extent.offset + offset, buffer),
+            Source::Memory(bytes) => {
+                let start = offset as usize;
+                buffer.copy_from_slice(&bytes[start..start + buffer.len()]);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// One partition of a disk. Reads and writes outside it are refused, so a
 /// wrong offset can never reach another partition.
 pub struct Region<'a> {
@@ -161,15 +187,14 @@ fn pieces(start: u64, end: u64) -> impl Iterator<Item = (u64, usize)> {
 }
 
 pub fn copy(
-    source: &File,
-    extent: Extent,
+    source: &Source,
     region: &Region,
     sector: u64,
     progress: &Progress,
 ) -> Result<(), WriteError> {
-    let head = HEAD.min(extent.length);
+    let head = HEAD.min(source.length());
     let mut buffer = vec![0u8; CHUNK];
-    for (offset, length) in pieces(head, extent.length).chain(pieces(0, head)) {
+    for (offset, length) in pieces(head, source.length()).chain(pieces(0, head)) {
         if progress.is_cancelled() {
             return Err(WriteError::Cancelled);
         }
@@ -177,7 +202,7 @@ pub fn copy(
         let padded = length.next_multiple_of(sector as usize);
         buffer[length..padded].fill(0);
         source
-            .read_at(extent.offset + offset, &mut buffer[..length])
+            .read(offset, &mut buffer[..length])
             .map_err(WriteError::Image)?;
         region
             .write(offset, &buffer[..padded])
@@ -188,21 +213,20 @@ pub fn copy(
 }
 
 pub fn verify(
-    source: &File,
-    extent: Extent,
+    source: &Source,
     region: &Region,
     sector: u64,
     progress: &Progress,
 ) -> Result<(), WriteError> {
     let mut expected = vec![0u8; CHUNK];
     let mut found = vec![0u8; CHUNK];
-    for (offset, length) in pieces(0, extent.length) {
+    for (offset, length) in pieces(0, source.length()) {
         if progress.is_cancelled() {
             return Err(WriteError::Cancelled);
         }
         let padded = length.next_multiple_of(sector as usize);
         source
-            .read_at(extent.offset + offset, &mut expected[..length])
+            .read(offset, &mut expected[..length])
             .map_err(WriteError::Image)?;
         region
             .read(offset, &mut found[..padded])
