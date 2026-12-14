@@ -12,9 +12,19 @@ function Shrinkable($p) {
     ([string]$p.GptType).Trim('{}') -eq 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7' -and $p.Guid -and
         $p.DriveLetter -and !$p.IsSystem -and !$p.IsHidden -and !$p.IsReadOnly -and !$p.IsOffline
 }
-function Options($d) {
+# What an install over the whole disk has to know about it: how it is
+# connected, how many NVMe drives Windows sees, and which volumes would go.
+function Facts($d, $nvme) {
+    $letters = @($d | Get-Partition -ErrorAction SilentlyContinue | Where-Object DriveLetter | ForEach-Object { [string]$_.DriveLetter }) -join ''
+    @{ bus=[string]$d.BusType; sector=[uint32]$d.LogicalSectorSize; nvme=[uint32]$nvme; letters=$letters }
+}
+function Options($d, $nvme) {
+    $facts = Facts $d $nvme
     if ($d.LargestFreeExtent -ge 1MB) {
-        [pscustomobject]@{ disk=$d.Number; guid=[string]$d.Guid; name=[string]$d.FriendlyName; volume=''; partition=''; offset=0; original=[uint64]$d.AllocatedSize; max=[uint64]$d.LargestFreeExtent }
+        # Where that space ends, or 0 when it is too small to say.
+        $gap = @([uint64]0, [uint64]0)
+        try { $gap = FreeGap $d $MiB } catch {}
+        [pscustomobject](@{ disk=$d.Number; guid=[string]$d.Guid; name=[string]$d.FriendlyName; volume=''; partition=''; offset=0; original=[uint64]$d.AllocatedSize; max=[uint64]$d.LargestFreeExtent; end=[uint64]($gap[0] + $gap[1]) } + $facts)
     }
     foreach ($p in @($d | Get-Partition -ErrorAction SilentlyContinue)) {
         if (!(Shrinkable $p)) { continue }
@@ -24,7 +34,7 @@ function Options($d) {
         if (!$limits -or !$limits.SizeMin -or $limits.SizeMin -ge $p.Size) { continue }
         $space = $p.Size - $limits.SizeMin
         if ($space -ge 1MB) {
-            [pscustomobject]@{ disk=$d.Number; guid=[string]$d.Guid; name=[string]$d.FriendlyName; volume=[string]$p.DriveLetter; partition=[string]$p.Guid; offset=$p.Offset; original=$p.Size; max=$space }
+            [pscustomobject](@{ disk=$d.Number; guid=[string]$d.Guid; name=[string]$d.FriendlyName; volume=[string]$p.DriveLetter; partition=[string]$p.Guid; offset=$p.Offset; original=$p.Size; max=$space; end=[uint64]($p.Offset + $p.Size) } + $facts)
         }
     }
 }
@@ -46,7 +56,8 @@ function ShrinkTarget($d, [uint64]$bytes) {
     $p
 }
 function AlignUp([uint64]$n) { [uint64]($n + ($MiB - $n % $MiB) % $MiB) }
-# Start of the largest gap between partitions that holds $need bytes.
+# Start and length of the largest gap between partitions that holds $need
+# bytes.
 function FreeGap($d, [uint64]$need) {
     $best = $null
     $bestLength = [uint64]0
@@ -64,7 +75,7 @@ function FreeGap($d, [uint64]$need) {
         if ($span[1] -gt $cursor) { $cursor = $span[1] }
     }
     if ($null -eq $best) { throw 'There is not enough unallocated space in one piece for the installer.' }
-    $best
+    ,@([uint64]$best, [uint64]$bestLength)
 }
 # A partition of one of Procmon's types. DiskPart accepts any type; some
 # Windows versions only take the well-known ones through New-Partition.
@@ -93,7 +104,9 @@ function NewTyped($d, [uint64]$offset, [uint64]$size, $type) {
     $made
 }
 if ($env:PROCMON_OPERATION -eq 'list') {
-    $rows = @(foreach ($d in @(Get-Disk)) { if (EligibleDisk $d) { Options $d } })
+    $nvme = 0
+    if (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue) { $nvme = @(Get-PhysicalDisk | Where-Object { [string]$_.BusType -eq 'NVMe' }).Count }
+    $rows = @(foreach ($d in @(Get-Disk)) { if (EligibleDisk $d) { Options $d $nvme } })
     ConvertTo-Json -InputObject $rows -Compress
 } elseif ($env:PROCMON_OPERATION -eq 'staged') {
     $found = @(Staged)
@@ -136,7 +149,9 @@ if ($env:PROCMON_OPERATION -eq 'list') {
             "Shrank $($p.DriveLetter): by $($bytes / 1MB) MiB. The space is unallocated and ready for the installer."
         } elseif ($env:PROCMON_OPERATION -eq 'stage') {
             # Make room if asked, then put the loader and installer partitions
-            # at the start of the free space, next to the volume they came from.
+            # at the start of the free space, next to the volume they came
+            # from. For an install over the whole disk they go at its end,
+            # so that everything before them is one piece for the new system.
             $loader = [uint64]$env:PROCMON_LOADER_BYTES
             $media = [uint64]$env:PROCMON_MEDIA_BYTES
             if ($loader -lt $MiB -or $media -lt $MiB -or ($loader % $MiB) -ne 0 -or ($media % $MiB) -ne 0) { throw 'Unexpected installer size.' }
@@ -150,7 +165,9 @@ if ($env:PROCMON_OPERATION -eq 'list') {
                 $start = AlignUp ([uint64]($now.Offset + $now.Size))
             } else {
                 if ($d.AllocatedSize -ne [uint64]$env:PROCMON_ORIGINAL) { throw 'The disk layout changed. Refresh the list and review the available space.' }
-                $start = FreeGap $d $need
+                $gap = FreeGap $d $need
+                $start = $gap[0]
+                if ($env:PROCMON_PLACE -eq 'end') { $start = [uint64]($gap[0] + $gap[1] - $need) }
             }
             $made = @()
             try {

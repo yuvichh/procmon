@@ -23,10 +23,19 @@ fn utf16(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// An `EFI_LOAD_OPTION` that loads `\EFI\BOOT\<loader>` from `partition`.
+/// Where Procmon's boot-time program is on the loader partition of a
+/// whole-disk install. It starts the image's loader when it is done.
+pub const ERASER: &str = r"\EFI\PROCMON\ERASE.EFI";
+
+/// Where an image keeps the loader the firmware starts: `BOOTX64.EFI`.
+pub fn loader_path(loader: &str) -> String {
+    format!(r"\EFI\BOOT\{loader}")
+}
+
+/// An `EFI_LOAD_OPTION` that loads the program at `path` from `partition`.
 /// Firmware finds the partition on any disk by its identifier.
-pub fn load_option(partition: &Partition, loader: &str) -> Vec<u8> {
-    let path = utf16(&format!(r"\EFI\BOOT\{loader}"));
+pub fn load_option(partition: &Partition, path: &str) -> Vec<u8> {
+    let path = utf16(path);
     // Hard drive media node: type 4, subtype 1, 42 bytes.
     let mut device = vec![0x04, 0x01, 42, 0];
     device.extend(partition.number.to_le_bytes());

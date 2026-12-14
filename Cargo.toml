@@ -1,6 +1,6 @@
 [package]
 name = "procmon"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Memory, CPU, storage and device monitor"
 repository = "https://github.com/yuvichh/procmon"
@@ -10,11 +10,13 @@ authors = ["Yuvraj <yuvrajbiswalofficial@gmail.com>"]
 # it with the same features adds no code beyond what Procmon calls.
 [dependencies]
 anyhow = "1.0.104"
+getrandom = "0.4"
 gpui-kit = "0.6"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+sha2 = "0.11"
 sysinfo = "0.39.6"
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]

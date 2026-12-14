@@ -54,6 +54,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The program Procmon for Windows leaves on the disk to run before an
+      # installer starts. It is its own crate, built for the firmware.
+      - name: Check the boot-time program
+        shell: bash
+        working-directory: efi
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --release --target x86_64-unknown-uefi -- -D warnings
+          cargo test --locked
+
       - name: Format
         run: cargo fmt --check
 

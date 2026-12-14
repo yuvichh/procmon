@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::copy::Blocks as _;
+use super::exfat::Store;
+use super::whole::Release;
 use super::{fat, iso};
 
 pub const MIB: u64 = 1024 * 1024;
@@ -40,6 +42,10 @@ pub struct Image {
     /// The live system will make a partition of its own in free space, and
     /// Procmon could not add the option that stops it.
     pub(super) claims_space: bool,
+    /// What the image is, when Procmon can install it over the whole disk.
+    pub release: Option<&'static Release>,
+    /// A newer or older release of such a system, which it cannot.
+    pub(super) untried: bool,
 }
 
 impl Image {
@@ -57,8 +63,30 @@ impl Image {
         )
     }
 
+    /// Sizes of the loader partition and of the partition that holds the
+    /// image as a file, for an install over the whole disk.
+    pub fn store_sizes(&self) -> (u64, u64) {
+        (self.partition_sizes().0, Store::room(self.size))
+    }
+
+    /// Whether the image is one to install beside Windows. Those that take
+    /// a whole disk are offered that instead, when Procmon knows how.
+    pub fn installs_beside(&self) -> bool {
+        self.release.is_none() && !self.untried
+    }
+
     /// A warning for images known not to install smoothly this way.
-    pub fn caution(&self) -> Option<&'static str> {
+    pub fn caution(&self) -> Option<String> {
+        if self.untried {
+            return Some(format!(
+                "Procmon installs {} without a USB drive, and this is another release. Its installer does not offer the disk it was started from.",
+                Release::tried()
+            ));
+        }
+        self.advice().map(str::to_owned)
+    }
+
+    fn advice(&self) -> Option<&'static str> {
         // Debian's installer images are labelled "Debian 13.8.0 amd64 n";
         // its live images, which start differently, "d-live 13.8.0 gn amd64".
         if self
@@ -142,6 +170,8 @@ pub fn inspect(path: &Path, loader: &str) -> Result<Image, String> {
             format!("This image has no UEFI loader for this computer (EFI/BOOT/{loader}).")
         })?;
     let label = (!label.is_empty()).then_some(label);
+    // When the image was made, as its volume descriptor records it.
+    let release = Release::of(label.as_deref(), &descriptor[813..829], size);
     let live = iso::find(&file, &["casper"]).is_some_and(|found| found.folder);
     let loader = label
         .as_deref()
@@ -152,10 +182,12 @@ pub fn inspect(path: &Path, loader: &str) -> Result<Image, String> {
     Ok(Image {
         path: path.to_path_buf(),
         size,
-        label,
         efi,
         claims_space: live && loader.is_none(),
         loader,
+        release,
+        untried: release.is_none() && Release::untried(label.as_deref()),
+        label,
     })
 }
 

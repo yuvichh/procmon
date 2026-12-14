@@ -1,4 +1,7 @@
 [toolchain]
 channel = "1.98.1"
 components = ["rustfmt", "clippy"]
+# The firmware target is for the boot-time program in `efi`, which the
+# Windows build carries.
+targets = ["x86_64-unknown-uefi"]
 profile = "minimal"

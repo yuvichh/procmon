@@ -130,6 +130,8 @@ pub enum Stage {
     Checking,
     /// Adding the boot entry.
     Registering,
+    /// Comparing the image with what its publisher released.
+    Verifying,
 }
 
 /// Shared between the worker and the page that shows how far it is.
@@ -153,6 +155,7 @@ impl Progress {
             1 => Stage::Copying,
             2 => Stage::Checking,
             3 => Stage::Registering,
+            4 => Stage::Verifying,
             _ => Stage::Preparing,
         }
     }
@@ -163,6 +166,10 @@ impl Progress {
             self.done.load(Ordering::Relaxed),
             self.total.load(Ordering::Relaxed),
         )
+    }
+
+    pub(super) fn advance(&self, bytes: u64) {
+        self.done.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn cancel(&self) {
@@ -207,7 +214,7 @@ pub fn copy(
         region
             .write(offset, &buffer[..padded])
             .map_err(WriteError::Disk)?;
-        progress.done.fetch_add(length as u64, Ordering::Relaxed);
+        progress.advance(length as u64);
     }
     Ok(())
 }
@@ -234,7 +241,7 @@ pub fn verify(
         if expected[..length] != found[..length] {
             return Err(WriteError::Mismatch);
         }
-        progress.done.fetch_add(length as u64, Ordering::Relaxed);
+        progress.advance(length as u64);
     }
     Ok(())
 }

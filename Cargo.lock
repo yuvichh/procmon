@@ -5165,10 +5165,11 @@ dependencies = [
 
 [[package]]
 name = "procmon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-io",
+ "getrandom 0.4.3",
  "gpui-kit",
  "image",
  "libc",
@@ -5180,6 +5181,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sysinfo 0.39.6",
  "trash",
  "wgpu",

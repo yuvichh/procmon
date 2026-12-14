@@ -12,11 +12,18 @@
 
 mod boot;
 mod copy;
+/// The list of partitions to remove, in the form Procmon's boot-time program
+/// reads it. Shared with that program so the two cannot disagree.
+#[allow(dead_code)]
+#[path = "../../efi/src/plan.rs"]
+mod erase;
+mod exfat;
 mod fat;
 mod gpt;
 mod image;
 mod iso;
 mod plan;
+mod whole;
 #[cfg(windows)]
 mod windows;
 
@@ -30,7 +37,7 @@ pub use image::inspect;
 #[cfg(windows)]
 pub use plan::{Plan, room};
 #[cfg(windows)]
-pub use windows::{Staged, is_uefi, loader, remove, restart, staged};
+pub use windows::{SECURE_BOOT, Staged, is_uefi, loader, remove, restart, secure_boot, staged};
 
 /// GPT partition types of the two partitions, as Windows writes them.
 pub const LOADER_TYPE: &str = "43a9ef86-0d9d-4b96-9a83-8411b8128d02";
@@ -46,6 +53,8 @@ pub enum WriteError {
     Disk(std::io::Error),
     /// The disk returned different bytes than were written.
     Mismatch,
+    /// The image is not the one its publisher released.
+    Damaged,
 }
 
 impl std::fmt::Display for WriteError {
@@ -58,6 +67,9 @@ impl std::fmt::Display for WriteError {
             WriteError::Mismatch => {
                 f.write_str("The disk returned different data than was written to it.")
             }
+            WriteError::Damaged => f.write_str(
+                "The image is not the same as the one that was published. Download it again.",
+            ),
         }
     }
 }
@@ -74,19 +86,7 @@ pub fn write(
     media_id: [u8; 16],
     progress: &Progress,
 ) -> Result<boot::Partition, WriteError> {
-    let entries = gpt::entries(disk, sector).map_err(|err| {
-        WriteError::Layout(format!("the partition table couldn't be read ({err})"))
-    })?;
-    let find = |id: [u8; 16], kind: &str, what: &str| {
-        let kind = gpt::guid_bytes(kind);
-        entries
-            .iter()
-            .find(|entry| entry.id == id && Some(entry.kind) == kind)
-            .copied()
-            .ok_or_else(|| WriteError::Layout(format!("the {what} partition is missing")))
-    };
-    let loader = find(loader_id, LOADER_TYPE, "loader")?;
-    let media = find(media_id, MEDIA_TYPE, "installer")?;
+    let (_, loader, media) = partitions(disk, sector, loader_id, media_id)?;
     let region = |entry: &gpt::Entry, needed: u64, what: &str| {
         let length = entry.sectors() * sector;
         if length < needed.next_multiple_of(sector) {
@@ -126,4 +126,30 @@ pub fn write(
         sectors: loader.sectors(),
         id: loader.id,
     })
+}
+
+/// The disk's partition table and, from it, the two partitions made for the
+/// installer: they must have the identifiers Windows reported and Procmon's
+/// types.
+fn partitions(
+    disk: &dyn copy::Blocks,
+    sector: u64,
+    loader_id: [u8; 16],
+    media_id: [u8; 16],
+) -> Result<(gpt::Table, gpt::Entry, gpt::Entry), WriteError> {
+    let table = gpt::read(disk, sector).map_err(|err| {
+        WriteError::Layout(format!("the partition table couldn't be read ({err})"))
+    })?;
+    let find = |id: [u8; 16], kind: &str, what: &str| {
+        let kind = gpt::guid_bytes(kind);
+        table
+            .entries
+            .iter()
+            .find(|entry| entry.id == id && Some(entry.kind) == kind)
+            .copied()
+            .ok_or_else(|| WriteError::Layout(format!("the {what} partition is missing")))
+    };
+    let loader = find(loader_id, LOADER_TYPE, "loader")?;
+    let media = find(media_id, MEDIA_TYPE, "installer")?;
+    Ok((table, loader, media))
 }

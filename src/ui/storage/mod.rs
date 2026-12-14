@@ -3,6 +3,8 @@ mod cleanup;
 #[cfg(windows)]
 mod installer;
 mod largest;
+#[cfg(target_os = "linux")]
+mod leftover;
 #[cfg(windows)]
 mod partitions;
 mod treemap;
@@ -34,6 +36,8 @@ pub struct StoragePage {
     partitions: gpui_kit::Entity<partitions::Partitions>,
     #[cfg(windows)]
     installer: gpui_kit::Entity<installer::Installer>,
+    #[cfg(target_os = "linux")]
+    leftover: gpui_kit::Entity<leftover::Installer>,
     #[cfg(windows)]
     _layout_updates: [gpui_kit::Subscription; 2],
     volumes: Vec<Volume>,
@@ -80,6 +84,8 @@ impl StoragePage {
             partitions,
             #[cfg(windows)]
             installer,
+            #[cfg(target_os = "linux")]
+            leftover: cx.new(|cx| leftover::Installer::new(_window, cx)),
             #[cfg(windows)]
             _layout_updates: layout_updates,
             volumes: storage::list_volumes(),
@@ -562,6 +568,8 @@ impl Render for StoragePage {
         let body = body
             .child(self.partitions.clone())
             .child(self.installer.clone());
+        #[cfg(target_os = "linux")]
+        let body = body.child(self.leftover.clone());
         page_scroll("storage-page").child(
             body.child(
                 div()

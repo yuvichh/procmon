@@ -1,0 +1,24 @@
+[package]
+name = "procmon-efi"
+version = "0.1.0"
+edition = "2024"
+description = "Runs before the installer starts and removes the partitions Procmon was asked to erase"
+publish = false
+
+# Built on its own for the firmware (x86_64-unknown-uefi), and tested on the
+# host with plain `cargo test`. It has no dependencies.
+[workspace]
+
+[[bin]]
+name = "procmon"
+path = "src/main.rs"
+test = true
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

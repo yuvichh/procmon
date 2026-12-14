@@ -25,11 +25,14 @@ function Typed($type) { Get-TestDisk | Get-Partition | Where-Object { ([string]$
 
 try {
     $commands = Join-Path $folder.FullName 'create.txt'
-    @("create vdisk file=`"$vhd`" maximum=8192 type=expandable", 'attach vdisk') | Set-Content -Encoding Default -LiteralPath $commands
+    # Large enough for an install over the whole disk, which wants room for
+    # a system before the installer. The file only grows with what is written.
+    @("create vdisk file=`"$vhd`" maximum=65536 type=expandable", 'attach vdisk') | Set-Content -Encoding Default -LiteralPath $commands
     & "$env:SystemRoot\System32\diskpart.exe" /s $commands | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test image' }
     Get-TestDisk | Initialize-Disk -PartitionStyle GPT
-    $volume = Get-TestDisk | New-Partition -Size 6GB -AssignDriveLetter
+    $volumeSize = 48GB
+    $volume = Get-TestDisk | New-Partition -Size $volumeSize -AssignDriveLetter
     $volume | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'ProcmonFixture' -Confirm:$false | Out-Null
     $marker = "$($volume.DriveLetter):\marker.txt"
     Set-Content -LiteralPath $marker -Value 'procmon'
@@ -92,12 +95,17 @@ try {
     Test-Rust 'lab_stages_and_removes_an_installer'
     Test-Rust 'firmware_keeps_and_forgets_the_boot_entry'
 
+    # An install over the whole disk, up to the restart that would erase it:
+    # the installer at the end of what the volume gave up, with Procmon's
+    # boot-time program, its list of partitions and the installer's answers.
+    Test-Rust 'lab_stages_a_whole_disk_install'
+
     # The volume that was shrunk still holds its files and checks clean.
     if ((Get-Content -LiteralPath $marker) -ne 'procmon') { throw 'The shrunk volume lost a file' }
     $scan = Repair-Volume -DriveLetter $volume.DriveLetter -Scan
     if ($scan -ne 'NoErrorsFound') { throw "The shrunk volume reports: $scan" }
     $after = Get-TestDisk | Get-Partition | Where-Object Guid -eq $volume.Guid
-    if ($after.Size -ge 6GB) { throw 'The volume was not shrunk' }
+    if ($after.Size -ge $volumeSize) { throw 'The volume was not shrunk' }
     'Installer workflow tests passed.'
 } finally {
     if (Test-Path $vhd) {

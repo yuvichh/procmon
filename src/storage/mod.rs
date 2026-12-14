@@ -14,3 +14,5 @@ pub use volumes::{Volume, list_volumes};
 
 #[cfg(any(windows, test))]
 pub mod partitions;
+#[cfg(any(target_os = "linux", test))]
+pub mod reclaim;
