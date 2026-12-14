@@ -15,6 +15,15 @@ Options:
   --inspect <pid>    Open the detail sheet for a process
   -h, --help         Print this help";
 
+/// What only Procmon for Linux does from a terminal.
+#[cfg(target_os = "linux")]
+const LINUX_USAGE: &str = "
+  --remove-installer
+                     Remove the installer Procmon for Windows left on the disk
+                     and give its space to this system (run with sudo)";
+#[cfg(not(target_os = "linux"))]
+const LINUX_USAGE: &str = "";
+
 #[derive(Debug, Default)]
 pub struct LaunchOptions {
     page: Option<Page>,
@@ -29,8 +38,12 @@ impl LaunchOptions {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             if matches!(arg.as_str(), "-h" | "--help") {
-                println!("{USAGE}");
+                println!("{USAGE}{LINUX_USAGE}");
                 std::process::exit(0);
+            }
+            #[cfg(target_os = "linux")]
+            if arg == "--remove-installer" {
+                std::process::exit(crate::storage::reclaim::remove_from_terminal());
             }
             match (arg.as_str(), args.next()) {
                 ("--page", Some(name)) => match name.parse() {
@@ -43,7 +56,9 @@ impl LaunchOptions {
                     Ok(pid) => options.inspect = Some(Pid(pid)),
                     Err(_) => eprintln!("procmon: `{pid}` is not a process id"),
                 },
-                (flag, _) => eprintln!("procmon: ignoring unexpected argument `{flag}`\n\n{USAGE}"),
+                (flag, _) => eprintln!(
+                    "procmon: ignoring unexpected argument `{flag}`\n\n{USAGE}{LINUX_USAGE}"
+                ),
             }
         }
         options
