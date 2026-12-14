@@ -1,5 +1,5 @@
 //! Just enough FAT to check that a boot image holds a UEFI loader, and to
-//! add one small file to a boot image held in memory.
+//! add small files and a label to a boot image held in memory.
 
 use std::fs::File;
 
@@ -229,20 +229,49 @@ impl Volume {
         Some(slots)
     }
 
+    /// The entry called `name` in `folder`, by its long name or, for a name
+    /// short enough to have none, by its 8.3 name. Case is not significant.
     fn find(&self, source: &(impl Bytes + ?Sized), folder: Folder, name: &str) -> Option<Entry> {
-        let wanted = short_name(name);
-        self.slots(source, folder)?
-            .iter()
-            .map(|(_, slot)| slot)
-            .take_while(|slot| slot[0] != 0)
-            // Skip deleted entries, long-name pieces and volume labels.
-            .find(|slot| slot[0] != 0xE5 && slot[11] & 0x08 == 0 && slot[..11] == wanted)
-            .map(|slot| Entry {
-                folder: slot[11] & 0x10 != 0,
-                cluster: u32::from(u16::from_le_bytes([slot[20], slot[21]])) << 16
-                    | u32::from(u16::from_le_bytes([slot[26], slot[27]])),
-                size: u32::from_le_bytes([slot[28], slot[29], slot[30], slot[31]]),
-            })
+        let short = fits_short(name).then(|| short_name(name));
+        // Pieces of a long name come before the entry they belong to, last
+        // piece first.
+        let mut long: Vec<u16> = Vec::new();
+        for (_, slot) in self.slots(source, folder)? {
+            match slot[0] {
+                0 => break,
+                0xE5 => long.clear(),
+                _ if slot[11] == LONG_NAME => {
+                    if slot[0] & 0x40 != 0 {
+                        long.clear();
+                    }
+                    let piece = [&slot[1..11], &slot[14..26], &slot[28..32]].concat();
+                    let units = piece
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|unit| u16::from_le_bytes(*unit));
+                    long.splice(0..0, units);
+                }
+                // A volume label is not a file.
+                _ if slot[11] & 0x08 != 0 => long.clear(),
+                _ => {
+                    let end = long.iter().position(|unit| *unit == 0);
+                    let spelled = String::from_utf16_lossy(&long[..end.unwrap_or(long.len())]);
+                    let matches = (!spelled.is_empty() && spelled.eq_ignore_ascii_case(name))
+                        || short.is_some_and(|short| slot[..11] == short);
+                    if matches {
+                        return Some(Entry {
+                            folder: slot[11] & 0x10 != 0,
+                            cluster: u32::from(u16::from_le_bytes([slot[20], slot[21]])) << 16
+                                | u32::from(u16::from_le_bytes([slot[26], slot[27]])),
+                            size: u32::from_le_bytes([slot[28], slot[29], slot[30], slot[31]]),
+                        });
+                    }
+                    long.clear();
+                }
+            }
+        }
+        None
     }
 
     /// Where the table entry for `cluster` is, and how many bytes it spans.
@@ -308,29 +337,92 @@ impl Volume {
         Some(cluster as u32)
     }
 
-    /// Puts `entry` in the first free slot of `folder`, giving the folder
-    /// another cluster when it is full.
-    fn add_entry(&self, image: &mut [u8], folder: Folder, entry: [u8; 32]) -> Option<()> {
-        let slots = self.slots(&*image, folder)?;
-        let free = slots.iter().find(|(_, slot)| matches!(slot[0], 0 | 0xE5));
-        let at = match (free, folder, self.root) {
-            (Some((offset, _)), ..) => *offset,
-            // The fixed root folder cannot grow.
-            (None, Folder::Root, Root::Fixed { .. }) => return None,
-            (None, Folder::Root, Root::Cluster(first)) | (None, Folder::At(first), _) => {
-                let (last, _) = *self.chain(&*image, first)?.last()?;
-                let added = self.allocate(image)?;
-                self.set_next(
-                    image,
-                    (last - self.data) / self.cluster + 2,
-                    u64::from(added),
-                )?;
-                self.data + u64::from(added - 2) * self.cluster
+    /// Puts `entries` in the first free slots of `folder` that follow one
+    /// another, giving the folder another cluster when it has none.
+    fn add_entries(&self, image: &mut [u8], folder: Folder, entries: &[[u8; 32]]) -> Option<()> {
+        // A folder never needs more than this many clusters for one name.
+        for _ in 0..CHAIN_LIMIT {
+            let slots = self.slots(&*image, folder)?;
+            let free = |index: usize| matches!(slots[index].1[0], 0 | 0xE5);
+            let run = (0..slots.len().saturating_sub(entries.len() - 1))
+                .find(|start| (*start..start + entries.len()).all(free));
+            if let Some(start) = run {
+                for (entry, (offset, _)) in entries.iter().zip(&slots[start..]) {
+                    let at = usize::try_from(*offset).ok()?;
+                    image.get_mut(at..at + 32)?.copy_from_slice(entry);
+                }
+                return Some(());
             }
+            let first = match (folder, self.root) {
+                // The fixed root folder cannot grow.
+                (Folder::Root, Root::Fixed { .. }) => return None,
+                (Folder::Root, Root::Cluster(first)) | (Folder::At(first), _) => first,
+            };
+            let (last, _) = *self.chain(&*image, first)?.last()?;
+            let added = self.allocate(image)?;
+            self.set_next(
+                image,
+                (last - self.data) / self.cluster + 2,
+                u64::from(added),
+            )?;
+        }
+        None
+    }
+
+    /// The directory entries for something called `name` in `folder`: the
+    /// pieces of its long name, when it needs one, then `entry` under a
+    /// short name no other entry of the folder has.
+    fn named(
+        &self,
+        image: &[u8],
+        folder: Folder,
+        name: &str,
+        attributes: u8,
+        cluster: u32,
+        size: u32,
+    ) -> Option<Vec<[u8; 32]>> {
+        if fits_short(name) {
+            return Some(vec![entry(short_name(name), attributes, cluster, size)]);
+        }
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if units.is_empty() || units.len() > 255 || name.contains(['/', '\\']) {
+            return None;
+        }
+        let slots = self.slots(image, folder)?;
+        let taken = |short: &[u8; 11]| {
+            slots
+                .iter()
+                .take_while(|(_, slot)| slot[0] != 0)
+                .any(|(_, slot)| slot[11] != LONG_NAME && slot[..11] == short[..])
         };
-        let at = usize::try_from(at).ok()?;
-        image.get_mut(at..at + 32)?.copy_from_slice(&entry);
-        Some(())
+        let short = (1..=9)
+            .map(|n| alias(name, n))
+            .find(|short| !taken(short))?;
+        let sum = short
+            .iter()
+            .fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte));
+        let mut entries = Vec::new();
+        let pieces = units.chunks(13).enumerate().collect::<Vec<_>>();
+        for (index, piece) in pieces.iter().rev() {
+            // A piece that is not full ends in a zero, then in ones.
+            let mut padded = [0xFFFFu16; 13];
+            padded[..piece.len()].copy_from_slice(piece);
+            if piece.len() < 13 {
+                padded[piece.len()] = 0;
+            }
+            let bytes: Vec<u8> = padded.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+            let mut slot = [0u8; 32];
+            // Numbered from one, with a mark on the last piece.
+            slot[0] = (*index as u8 + 1) | if index + 1 == pieces.len() { 0x40 } else { 0 };
+            slot[1..11].copy_from_slice(&bytes[..10]);
+            slot[11] = LONG_NAME;
+            slot[13] = sum;
+            slot[14..26].copy_from_slice(&bytes[10..22]);
+            slot[28..].copy_from_slice(&bytes[22..]);
+            entries.push(slot);
+        }
+        entries.push(entry(short, attributes, cluster, size));
+        Some(entries)
     }
 
     fn make_folder(&self, image: &mut [u8], parent: Folder, name: &str) -> Option<u32> {
@@ -343,15 +435,17 @@ impl Volume {
         let own = image.get_mut(at..at + 64)?;
         own[..32].copy_from_slice(&entry(*b".          ", 0x10, cluster, 0));
         own[32..].copy_from_slice(&entry(*b"..         ", 0x10, above, 0));
-        self.add_entry(image, parent, entry(short_name(name), 0x10, cluster, 0))?;
+        let entries = self.named(&*image, parent, name, 0x10, cluster, 0)?;
+        self.add_entries(image, parent, &entries)?;
         Some(cluster)
     }
 }
 
 /// Adds a file to the FAT file system held in `image`, creating the folders
-/// on the way. `path` is 8.3 names from the root. `None` when there is no
-/// room or something is already there; the image may then be half changed
-/// and must be thrown away.
+/// on the way. `path` is names from the root; one too long for 8.3 is stored
+/// as a long name, spelled as given. `None` when there is no room or
+/// something is already there; the image may then be half changed and must
+/// be thrown away.
 pub fn add_file(image: &mut [u8], path: &[&str], contents: &[u8]) -> Option<()> {
     let volume = Volume::open(&*image)?;
     let (name, folders) = path.split_last()?;
@@ -379,9 +473,50 @@ pub fn add_file(image: &mut [u8], path: &[&str], contents: &[u8]) -> Option<()> 
         previous = Some(u64::from(cluster));
     }
     let size = u32::try_from(contents.len()).ok()?;
-    volume.add_entry(image, folder, entry(short_name(name), 0x20, first, size))?;
+    let entries = volume.named(&*image, folder, name, 0x20, first, size)?;
+    volume.add_entries(image, folder, &entries)?;
     if let Root::Cluster(_) = volume.root {
         forget_free_count(image, volume.sector);
+    }
+    Some(())
+}
+
+/// Names the file system held in `image`: in its boot sector, where FAT32
+/// keeps a second copy, and in its root folder, which is where Linux looks
+/// first. `label` is at most 11 characters and stored in capitals.
+pub fn set_label(image: &mut [u8], label: &str) -> Option<()> {
+    let volume = Volume::open(&*image)?;
+    if label.is_empty() || label.len() > 11 || !label.bytes().all(short_byte) {
+        return None;
+    }
+    let mut name = [b' '; 11];
+    for (slot, byte) in name.iter_mut().zip(label.bytes()) {
+        *slot = byte.to_ascii_uppercase();
+    }
+    // The label follows the "extended boot record" mark, when there is one.
+    let (mark, copy) = match volume.root {
+        Root::Fixed { .. } => (38, 0),
+        Root::Cluster(_) => (66, usize::from(u16::from_le_bytes([image[50], image[51]]))),
+    };
+    for sector in [0, copy] {
+        let at = sector * volume.sector as usize;
+        if (sector == 0 || at != 0) && image.get(at + mark) == Some(&0x29) {
+            image
+                .get_mut(at + mark + 5..at + mark + 16)?
+                .copy_from_slice(&name);
+        }
+    }
+    let slots = volume.slots(&*image, Folder::Root)?;
+    let existing = slots
+        .iter()
+        .take_while(|(_, slot)| slot[0] != 0)
+        .find(|(_, slot)| slot[0] != 0xE5 && slot[11] != LONG_NAME && slot[11] & 0x08 != 0);
+    match existing {
+        Some((offset, _)) => {
+            let at = usize::try_from(*offset).ok()?;
+            image.get_mut(at..at + 11)?.copy_from_slice(&name);
+        }
+        None => volume.add_entries(image, Folder::Root, &[entry(name, 0x08, 0, 0)])?,
     }
     Some(())
 }
@@ -410,6 +545,46 @@ fn entry(name: [u8; 11], attributes: u8, cluster: u32, size: u32) -> [u8; 32] {
     entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
     entry[28..].copy_from_slice(&size.to_le_bytes());
     entry
+}
+
+/// The attributes that mark a directory entry as a piece of a long name.
+const LONG_NAME: u8 = 0x0F;
+
+/// Whether an 8.3 name may hold this byte.
+fn short_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'()-@^_`{}~".contains(&byte)
+}
+
+/// Whether `name` can be stored as an 8.3 name alone.
+fn fits_short(name: &str) -> bool {
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    (1..=8).contains(&stem.len())
+        && extension.len() <= 3
+        && !(name.ends_with('.'))
+        && stem.bytes().chain(extension.bytes()).all(short_byte)
+}
+
+/// The 8.3 name that stands in for a long one: `USER_C~1JSO` for
+/// `user_configuration.json`, numbered so that it can be made unique.
+fn alias(name: &str, number: usize) -> [u8; 11] {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, extension),
+        _ => (name, ""),
+    };
+    let kept = |text: &str, most: usize| {
+        text.bytes()
+            .filter(|byte| short_byte(*byte))
+            .map(|byte| byte.to_ascii_uppercase())
+            .take(most)
+            .collect::<Vec<u8>>()
+    };
+    let mut short = [b' '; 11];
+    let mut stem = kept(stem, 6);
+    stem.extend([b'~', b'0' + number as u8]);
+    short[..stem.len()].copy_from_slice(&stem);
+    let extension = kept(extension, 3);
+    short[8..8 + extension.len()].copy_from_slice(&extension);
+    short
 }
 
 /// `BOOTX64.EFI` as a directory stores it: `BOOTX64 EFI`, space padded.
