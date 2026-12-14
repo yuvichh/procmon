@@ -1,12 +1,16 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::copy::{Blocks, Progress, Stage};
+use super::exfat::Store;
 use super::image::{Image, MIB, inspect};
 use super::plan::{Plan, room};
-use super::{LOADER_TYPE, MEDIA_TYPE, WriteError, boot, fat, gpt, write};
+use super::whole::{self, Chance, Release};
+use super::{LOADER_TYPE, MEDIA_TYPE, WriteError, boot, erase, fat, gpt, write};
 use crate::storage::partitions::Target;
 
 const SECTOR: usize = 512;
@@ -469,6 +473,80 @@ fn adds_files_to_every_kind_of_fat() {
     assert!(fat::add_file(&mut image, &["ONE.TOO"], b"").is_none());
 }
 
+#[test]
+fn stores_names_too_long_for_a_short_one() {
+    for sectors in [4000, 20_000, 80_000] {
+        let mut image = blank_fat(sectors);
+        let answers = "user_configuration.json";
+        let other = "user_credentials.json";
+        fat::add_file(&mut image, &[answers], b"{}").unwrap();
+        fat::add_file(&mut image, &[other], b"[]").unwrap();
+        fat::add_file(&mut image, &["defer-provisioning"], b"").unwrap();
+        fat::add_file(&mut image, &["boot", "2026-12-02-14-42-47-00.uuid"], b"").unwrap();
+        fat::add_file(&mut image, &["boot", "grub", "grub.cfg"], b"menu").unwrap();
+        let volume = fat::Volume::open(&image[..]).unwrap();
+        let read = |path: &[&str]| volume.file(&image[..], path);
+        assert_eq!(read(&[answers]).as_deref(), Some(&b"{}"[..]));
+        assert_eq!(read(&[other]).as_deref(), Some(&b"[]"[..]));
+        assert_eq!(read(&["DEFER-PROVISIONING"]).as_deref(), Some(&b""[..]));
+        assert_eq!(
+            read(&["BOOT", "2026-12-02-14-42-47-00.UUID"]).as_deref(),
+            Some(&b""[..])
+        );
+        assert_eq!(
+            read(&["BOOT", "GRUB", "GRUB.CFG"]).as_deref(),
+            Some(&b"menu"[..])
+        );
+        // Each long name got a short one of its own, and neither answers to
+        // a name that merely starts the same.
+        assert_eq!(read(&["USER_C~1.JSO"]).as_deref(), Some(&b"{}"[..]));
+        assert_eq!(read(&["USER_C~2.JSO"]).as_deref(), Some(&b"[]"[..]));
+        assert!(read(&["user_configuration.jso"]).is_none());
+        assert!(read(&["user_con.jso"]).is_none());
+        assert!(fat::add_file(&mut image.clone(), &[answers], b"again").is_none());
+    }
+}
+
+#[test]
+fn names_a_file_system() {
+    for sectors in [4000, 20_000, 80_000] {
+        let mut image = blank_fat(sectors);
+        // One with the label in its boot sector, as formatters leave it.
+        let mark = if sectors == 80_000 { 66 } else { 38 };
+        image[mark] = 0x29;
+        put(&mut image, mark + 5, b"ARCHISO_EFI");
+        fat::add_file(&mut image, &["FIRST.TXT"], b"1").unwrap();
+        let labels = |image: &[u8]| {
+            let root = if sectors == 80_000 {
+                // Cluster 2, after the reserved sectors and both tables.
+                let tables = u32::from_le_bytes(image[36..40].try_into().unwrap()) as usize;
+                (32 + 2 * tables) * SECTOR
+            } else {
+                let tables = u16::from_le_bytes([image[22], image[23]]) as usize;
+                (1 + 2 * tables) * SECTOR
+            };
+            image[root..root + 16 * 32]
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .filter(|slot| slot[0] != 0 && slot[11] == 0x08)
+                .map(|slot| slot[..11].to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert!(labels(&image).is_empty());
+        fat::set_label(&mut image, "cidata").unwrap();
+        assert_eq!(labels(&image), [b"CIDATA     ".to_vec()]);
+        assert_eq!(&image[mark + 5..mark + 16], b"CIDATA     ");
+        // A second label replaces the first.
+        fat::set_label(&mut image, "OTHER").unwrap();
+        assert_eq!(labels(&image), [b"OTHER      ".to_vec()]);
+        assert!(fat::set_label(&mut image, "far too long a label").is_none());
+        let volume = fat::Volume::open(&image[..]).unwrap();
+        assert!(volume.has_file(&image[..], &["FIRST.TXT"]));
+        assert!(!volume.has_file(&image[..], &["OTHER"]));
+    }
+}
+
 const FILL: u8 = 0xA5;
 const LOADER_ID: [u8; 16] = [0x11; 16];
 const MEDIA_ID: [u8; 16] = [0x22; 16];
@@ -675,7 +753,7 @@ fn builds_the_boot_entry_firmware_expects() {
         sectors: 0x2000,
         id: gpt::guid_bytes("a1b2c3d4-e5f6-0718-293a-4b5c6d7e8f90").unwrap(),
     };
-    let option = boot::load_option(&partition, "BOOTX64.EFI");
+    let option = boot::load_option(&partition, &boot::loader_path("BOOTX64.EFI"));
     let utf16 = |text: &str| -> Vec<u8> {
         text.encode_utf16()
             .chain([0])
@@ -746,6 +824,577 @@ fn plans_room_for_the_installer_and_the_new_system() {
     assert!(plan.summary().contains("unallocated space on Disk 0 (SSD)"));
     let cramped = Plan::new(&image, &target("", 3 * MIB), "1").err().unwrap();
     assert!(cramped.contains("no room"));
+}
+
+/// A place on an NVMe disk to keep an installer: the volume `letter`, or
+/// unallocated space, ending `end` bytes into the disk.
+fn place(disk: u32, letter: &str, max: u64, end: u64) -> Target {
+    serde_json::from_value(serde_json::json!({
+        "disk": disk, "guid": "d", "partition": "p", "offset": MIB, "original": end - MIB,
+        "name": "SSD", "volume": letter, "max": max, "end": end,
+        "bus": "NVMe", "nvme": 1, "sector": 512, "letters": "CD",
+    }))
+    .unwrap()
+}
+
+#[test]
+fn plans_an_install_over_the_whole_disk() {
+    let (file, mut image) = inspected(Table::Mbr);
+    const GIB: u64 = 1024 * MIB;
+    let volume = place(0, "C", 100 * GIB, 400 * GIB);
+    // Only an image Procmon was tried with.
+    assert!(Plan::whole(&image, &volume).is_err());
+    assert!(image.installs_beside());
+    image.release = Some(fixture_release(&fs::read(&file.0).unwrap()));
+    assert!(!image.installs_beside());
+
+    let plan = Plan::whole(&image, &volume).unwrap();
+    assert_eq!(plan.release().unwrap().name, "Fixture 1.0");
+    // The boot image, the file system that holds the image, and one MiB
+    // lost to alignment. None of it is room for the new system.
+    let (loader, media) = image.store_sizes();
+    assert_eq!(plan.bytes(), loader + media + MIB);
+    assert!(plan.bytes() < 8 * MIB);
+    assert_eq!(
+        plan.summary(),
+        "Erase Disk 0 (SSD) and install Fixture 1.0 on it?"
+    );
+    let detail = plan.detail();
+    assert!(detail.contains("shrinks C: by"), "{detail}");
+    assert!(detail.contains("Nothing is erased yet"));
+    assert!(detail.contains("everything on Disk 0 is deleted for good, including C: and D:"));
+    assert_eq!(plan.action(), "Copy installer");
+    let beside = Plan::new(&image, &volume, "1").unwrap();
+    assert!(beside.release().is_none());
+    assert!(beside.detail().contains("BitLocker"));
+    assert_eq!(beside.action(), "Add installer");
+
+    // No room for the installer, or too little before it for a system.
+    let full = Plan::whole(&image, &place(0, "C", 2 * MIB, 400 * GIB));
+    assert!(full.err().unwrap().contains("no room for the installer"));
+    let early = Plan::whole(&image, &place(0, "C", 100 * GIB, 30 * GIB));
+    assert!(
+        early
+            .err()
+            .unwrap()
+            .contains("too little room before the end of C:")
+    );
+    // Not the computer's one NVMe drive.
+    let mut sata = serde_json::to_value(serde_json::json!({
+        "disk": 0, "guid": "d", "partition": "p", "offset": MIB, "original": GIB,
+        "name": "SSD", "volume": "C", "max": 100 * GIB, "end": 400 * GIB,
+        "bus": "SATA", "nvme": 0, "sector": 512, "letters": "C",
+    }))
+    .unwrap();
+    let target: Target = serde_json::from_value(sata.take()).unwrap();
+    assert!(Plan::whole(&image, &target).err().unwrap().contains("NVMe"));
+
+    // Of several places on a disk, the one furthest along it is used, and
+    // places on other disks are not considered.
+    let targets = [
+        place(0, "C", 100 * GIB, 200 * GIB),
+        place(0, "", 50 * GIB, 300 * GIB),
+        place(0, "D", 2 * MIB, 400 * GIB),
+        place(1, "E", 100 * GIB, 900 * GIB),
+    ];
+    let chosen = Plan::whole_on(&image, &targets, 0).unwrap();
+    assert_eq!(chosen.target.end(), 300 * GIB);
+    assert!(chosen.detail().contains("into the unallocated space"));
+    assert!(
+        Plan::whole_on(&image, &targets[2..3], 0)
+            .err()
+            .unwrap()
+            .contains("no room")
+    );
+    assert!(Plan::whole_on(&image, &targets, 7).is_err());
+}
+
+/// The checksums exFAT uses, written out again so the tests do not trust
+/// the code they check.
+fn rotate_sum(bytes: impl Iterator<Item = u8>, bits: u32) -> u32 {
+    bytes.fold(0u32, |sum, byte| {
+        let turned = if bits == 16 {
+            u32::from((sum as u16).rotate_right(1))
+        } else {
+            sum.rotate_right(1)
+        };
+        let sum = turned.wrapping_add(u32::from(byte));
+        if bits == 16 { sum & 0xFFFF } else { sum }
+    })
+}
+
+/// What a reader finds in an exFAT volume held in memory up to its file:
+/// the file's name, where its bytes start and how long it is. Panics on
+/// anything a careful reader would refuse.
+fn read_store(head: &[u8], size: u64, serial: u32) -> (String, u64, u64) {
+    let u32_at = |at: usize| u64::from(u32::from_le_bytes(head[at..at + 4].try_into().unwrap()));
+    let u64_at = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap());
+    assert_eq!(&head[..11], b"\xEB\x76\x90EXFAT   ");
+    assert!(head[11..64].iter().all(|byte| *byte == 0));
+    assert_eq!(head[510..512], [0x55, 0xAA]);
+    let sector = 1u64 << head[108];
+    let cluster = sector << head[109];
+    assert_eq!((sector, cluster), (512, 32 * 1024));
+    assert_eq!(u64_at(72) * sector, size);
+    let (table, table_length, heap) = (u32_at(80), u32_at(84), u32_at(88));
+    let clusters = u32_at(92);
+    assert!(table >= 24 && heap >= table + table_length);
+    assert!(table_length * sector >= (clusters + 2) * 4);
+    assert_eq!(clusters, (size / sector - heap) / (cluster / sector));
+    assert_eq!(u32_at(100), u64::from(serial));
+    assert_eq!((head[104], head[105], head[110]), (0, 1, 1));
+    // Both boot regions are the same and carry the checksum of their first
+    // eleven sectors in every word of the twelfth.
+    let region = &head[..12 * 512];
+    assert_eq!(region, &head[12 * 512..24 * 512]);
+    let covered = region[..11 * 512]
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| ![106, 107, 112].contains(at))
+        .map(|(_, byte)| *byte);
+    let sum = rotate_sum(covered, 32).to_le_bytes();
+    assert!(
+        region[11 * 512..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|word| *word == sum)
+    );
+
+    let at = |number: u64| ((heap * sector) + (number - 2) * cluster) as usize;
+    let root = &head[at(u32_at(96))..at(u32_at(96)) + cluster as usize];
+    let entries = root.as_chunks::<32>().0;
+    let of = |kind: u8| entries.iter().position(|entry| entry[0] == kind).unwrap();
+    let field =
+        |entry: &[u8; 32], at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().unwrap());
+    let first = |entry: &[u8; 32]| u64::from(u32::from_le_bytes(entry[20..24].try_into().unwrap()));
+
+    let file = of(0x85);
+    let stream = &entries[file + 1];
+    assert_eq!((stream[0], stream[1]), (0xC0, 0x03), "one piece, no chain");
+    let count = usize::from(entries[file][1]);
+    let set = &entries[file..=file + count];
+    let covered = set
+        .iter()
+        .flatten()
+        .enumerate()
+        .filter(|(at, _)| ![2, 3].contains(at))
+        .map(|(_, byte)| *byte);
+    assert_eq!(
+        rotate_sum(covered, 16) as u16,
+        u16::from_le_bytes([set[0][2], set[0][3]])
+    );
+    let units: Vec<u16> = set[2..]
+        .iter()
+        .inspect(|entry| assert_eq!(entry[0], 0xC1))
+        .flat_map(|entry| {
+            entry[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|unit| u16::from_le_bytes(*unit))
+        })
+        .take(usize::from(stream[3]))
+        .collect();
+    let name = String::from_utf16(&units).unwrap();
+    let folded = name
+        .to_ascii_uppercase()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rotate_sum(folded.into_iter(), 16) as u16,
+        u16::from_le_bytes([stream[4], stream[5]])
+    );
+    let length = field(stream, 24);
+    assert_eq!(field(stream, 8), length);
+
+    // The bitmap marks exactly the clusters in use, which are the first.
+    let bitmap = &entries[of(0x81)];
+    assert_eq!(
+        (first(bitmap), field(bitmap, 24)),
+        (2, clusters.div_ceil(8))
+    );
+    let capitals = &entries[of(0x82)];
+    let used = first(stream) - 2 + length.div_ceil(cluster);
+    let bits = &head[at(2)..at(2) + field(bitmap, 24) as usize];
+    for number in 0..clusters {
+        let set = bits[(number / 8) as usize] >> (number % 8) & 1 == 1;
+        assert_eq!(set, number < used, "cluster {}", number + 2);
+    }
+    assert_eq!(first(capitals), 2 + field(bitmap, 24).div_ceil(cluster));
+    assert_eq!(u32_at(96), first(capitals) + 1);
+    assert_eq!(first(stream), u32_at(96) + 1);
+    // The capitals table folds a to z and says so for every character.
+    let table = &head[at(first(capitals))..at(first(capitals)) + field(capitals, 24) as usize];
+    assert_eq!(
+        rotate_sum(table.iter().copied(), 32),
+        u32::from_le_bytes(capitals[4..8].try_into().unwrap())
+    );
+    let mut folds = Vec::new();
+    let mut units = table
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit));
+    while let Some(unit) = units.next() {
+        match unit {
+            0xFFFF => {
+                let run = u32::from(units.next().unwrap());
+                let from = folds.len() as u32;
+                folds.extend((from..from + run).map(|same| same as u16));
+            }
+            other => folds.push(other),
+        }
+    }
+    assert_eq!(folds.len(), 0x10000);
+    for (index, folded) in folds.iter().enumerate() {
+        let expected = match index as u8 {
+            letter @ b'a'..=b'z' if index < 128 => u16::from(letter.to_ascii_uppercase()),
+            _ => index as u16,
+        };
+        assert_eq!(*folded, expected);
+    }
+    // Chains: the media type, a reserved entry, then each metadata file.
+    let chain = |number: u64| u32_at((table_offset(head) + number * 4) as usize);
+    assert_eq!((chain(0), chain(1)), (0xFFFF_FFF8, 0xFFFF_FFFF));
+    for number in 2..first(stream) {
+        let ends = number + 1 == first(capitals) || number >= first(capitals);
+        assert_eq!(chain(number), if ends { 0xFFFF_FFFF } else { number + 1 });
+    }
+    assert_eq!(chain(first(stream)), 0);
+    (name, at(first(stream)) as u64, length)
+}
+
+fn table_offset(head: &[u8]) -> u64 {
+    u64::from(u32::from_le_bytes(head[80..84].try_into().unwrap())) * 512
+}
+
+#[test]
+fn lays_out_a_file_system_around_one_file() {
+    for (size, length) in [
+        (64 * MIB, 50 * MIB + 123),
+        (8 * MIB, 1),
+        // Large enough that the bitmap takes more than one cluster.
+        (9000 * MIB, 6_427_947_008),
+    ] {
+        let store = Store::new(size, 512, "installer.iso", length, 0x2026_1214).unwrap();
+        let head = store.head();
+        assert_eq!(head.len() as u64, store.file());
+        let (name, offset, found) = read_store(&head, size, 0x2026_1214);
+        assert_eq!(
+            (name.as_str(), offset, found),
+            ("installer.iso", store.file(), length)
+        );
+    }
+    // The smallest partition for a file holds it, and one MiB less does not.
+    for length in [1, 32 * 1024, 700 * MIB, 6_427_947_008] {
+        let room = Store::room(length);
+        assert_eq!(room % MIB, 0);
+        assert!(Store::new(room, 512, "installer.iso", length, 1).is_some());
+        assert!(Store::new(room - MIB, 512, "installer.iso", length, 1).is_none());
+        assert!(room - length < 4 * MIB, "{} wasted", room - length);
+    }
+    assert!(Store::new(64 * MIB, 512, "installer.iso", 0, 1).is_none());
+    assert!(Store::new(64 * MIB, 500, "installer.iso", 1, 1).is_none());
+    assert!(Store::new(64 * MIB, 512, "an installer.iso", 1, 1).is_none());
+}
+
+/// A disk that keeps only what was written to it and reads as zeros
+/// everywhere else, so that it can be as large as a real one.
+#[derive(Default)]
+struct Sparse(Mutex<BTreeMap<u64, Vec<u8>>>);
+
+const PAGE: u64 = 64 * 1024;
+
+impl Sparse {
+    /// Pages that were written, by their number.
+    fn written(&self) -> Vec<u64> {
+        self.0.lock().unwrap().keys().copied().collect()
+    }
+
+    fn read(&self, offset: u64, length: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; length];
+        self.read_at(offset, &mut bytes).unwrap();
+        bytes
+    }
+}
+
+impl Blocks for Sparse {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let pages = self.0.lock().unwrap();
+        for (index, byte) in buffer.iter_mut().enumerate() {
+            let at = offset + index as u64;
+            *byte = pages
+                .get(&(at / PAGE))
+                .map_or(0, |page| page[(at % PAGE) as usize]);
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        assert_eq!((offset % 512, data.len() % 512), (0, 0), "whole sectors");
+        let mut pages = self.0.lock().unwrap();
+        for (index, byte) in data.iter().enumerate() {
+            let at = offset + index as u64;
+            pages
+                .entry(at / PAGE)
+                .or_insert_with(|| vec![0; PAGE as usize])[(at % PAGE) as usize] = *byte;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const DISK_ID: [u8; 16] = [0xD1; 16];
+const GIB: u64 = 1024 * MIB;
+
+/// A Windows computer's disk after Procmon made its two partitions:
+/// Windows' own three before them, at `loader` GiB, and a recovery
+/// partition after. `sector` is how long the table says sectors are.
+fn windows_disk(loader: u64, sector: u64) -> (Sparse, Vec<[u8; 16]>) {
+    let disk = Sparse::default();
+    let mut header = vec![0u8; sector as usize];
+    put(&mut header, 0, b"EFI PART");
+    put(&mut header, 40, &34u64.to_le_bytes());
+    put(&mut header, 56, &DISK_ID);
+    put(&mut header, 72, &2u64.to_le_bytes());
+    put(&mut header, 80, &128u32.to_le_bytes());
+    put(&mut header, 84, &128u32.to_le_bytes());
+    disk.write_at(sector, &header).unwrap();
+    let basic = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+    let at = |mib: u64| mib * MIB / sector;
+    let start = loader * 1024;
+    let parts = [
+        ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", [0x31; 16], 1, 100),
+        ("e3c9e316-0b5c-4db8-817d-f92df00215ae", [0x32; 16], 101, 16),
+        (basic, [0x33; 16], 117, start - 117),
+        (LOADER_TYPE, LOADER_ID, start, 2),
+        (MEDIA_TYPE, MEDIA_ID, start + 2, 12),
+        (
+            "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+            [0x34; 16],
+            start + 14,
+            1024,
+        ),
+    ];
+    let mut entries = vec![0u8; 128 * 128];
+    for (index, (kind, id, first, mib)) in parts.iter().enumerate() {
+        let entry = index * 128;
+        put(&mut entries, entry, &gpt::guid_bytes(kind).unwrap());
+        put(&mut entries, entry + 16, id);
+        put(&mut entries, entry + 32, &at(*first).to_le_bytes());
+        put(
+            &mut entries,
+            entry + 40,
+            &(at(first + mib) - 1).to_le_bytes(),
+        );
+    }
+    disk.write_at(2 * sector, &entries).unwrap();
+    let others = vec![[0x31; 16], [0x32; 16], [0x33; 16], [0x34; 16]];
+    (disk, others)
+}
+
+fn fixture_release(bytes: &[u8]) -> &'static Release {
+    use sha2::{Digest as _, Sha256};
+    let digest: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Box::leak(Box::new(Release {
+        name: "Fixture 1.0",
+        label: "Test Installer",
+        made: "2026120214424700",
+        size: bytes.len() as u64,
+        digest: Box::leak(digest.into_boxed_str()),
+    }))
+}
+
+#[test]
+fn stages_a_whole_disk_install_in_its_own_partitions() {
+    let (file, image) = inspected(Table::Gpt);
+    let source = fs::read(&file.0).unwrap();
+    let release = fixture_release(&source);
+    release.check(&image, &Progress::default()).unwrap();
+    let (disk, others) = windows_disk(50, 512);
+    let before = disk.written();
+    let chance = Chance {
+        serial: 0x2026_1214,
+        passphrase: "not the real one".into(),
+    };
+    let progress = Progress::default();
+    let program = b"MZ the boot-time program";
+    let partition = whole::write(
+        &image, release, &disk, 512, LOADER_ID, MEDIA_ID, program, &chance, &progress,
+    )
+    .unwrap();
+    let loader = 50 * GIB;
+    assert_eq!(
+        partition,
+        boot::Partition {
+            number: 4,
+            start: loader / 512,
+            sectors: 2 * MIB / 512,
+            id: LOADER_ID
+        }
+    );
+    assert_eq!(progress.stage(), Stage::Checking);
+    let (done, total) = progress.bytes();
+    assert_eq!(done, total);
+
+    // Nothing was written outside the two partitions.
+    let touched: Vec<u64> = disk
+        .written()
+        .into_iter()
+        .filter(|page| !before.contains(page))
+        .collect();
+    let pages = loader / PAGE..(loader + 14 * MIB) / PAGE;
+    assert!(touched.iter().all(|page| pages.contains(page)));
+
+    // The loader partition: the image's own loader, the menu and the mark
+    // its loader looks for, Procmon's program and list, and the answers.
+    let boot_image = disk.read(loader, EFI_BYTES);
+    let volume = fat::Volume::open(&boot_image[..]).unwrap();
+    let read = |path: &[&str]| volume.file(&boot_image[..], path).unwrap();
+    assert_eq!(read(&["EFI", "BOOT", "BOOTX64.EFI"]), b"MZ\x90\x00");
+    let menu = String::from_utf8(read(&["boot", "grub", "grub.cfg"])).unwrap();
+    assert!(menu.contains("set iso_path=/installer.iso"));
+    assert!(menu.contains("configfile /boot/grub/loopback.cfg"));
+    assert_eq!(read(&["boot", "2026-12-02-14-42-47-00.uuid"]), b"");
+    assert_eq!(read(whole::PROGRAM), program);
+    assert_eq!(read(&["defer-provisioning"]), b"");
+    assert_eq!(
+        read(&["user_credentials.json"]),
+        b"{\"encryption_password\": \"not the real one\"}\n"
+    );
+    let answers: serde_json::Value =
+        serde_json::from_slice(&read(&["user_configuration.json"])).unwrap();
+    let plan = &answers["omarchy_install"]["free_space_plan"];
+    assert_eq!(plan["disk"], "/dev/nvme0n1");
+    assert_eq!(plan["needs_mklabel"], false);
+    assert_eq!(plan["efi_start_b"], MIB);
+    assert_eq!(plan["efi_end_b"], MIB + 2 * GIB);
+    assert_eq!(plan["root_start_b"], 2 * MIB + 2 * GIB);
+    assert_eq!(plan["root_end_b"], loader);
+    assert_eq!(answers["omarchy_install"]["mode"], "protected");
+    assert_eq!(answers["bootloader_config"]["bootloader"], "Limine");
+    let root = 13 * SECTOR;
+    assert_eq!(&boot_image[root..root + 11], b"CIDATA     ");
+
+    // The boot-time program keeps partitions of the same two types.
+    assert_eq!(
+        erase::KEPT.to_vec(),
+        [LOADER_TYPE, MEDIA_TYPE].map(|kind| gpt::guid_bytes(kind).unwrap())
+    );
+    // The list names this disk and every partition but Procmon's two.
+    let list = read(whole::LIST);
+    let named = erase::Plan::parse(&list).unwrap();
+    assert_eq!(named.disk, DISK_ID);
+    assert_eq!(list.len(), 36 + others.len() * 16);
+    assert!(others.iter().all(|id| named.names(id)));
+    assert!(!named.names(&LOADER_ID) && !named.names(&MEDIA_ID));
+
+    // The installer partition: a file system holding the image as a file.
+    let media = loader + 2 * MIB;
+    let head = disk.read(media, 4 * MIB as usize);
+    let (name, offset, length) = read_store(&head, 12 * MIB, 0x2026_1214);
+    assert_eq!(
+        (name.as_str(), length),
+        ("installer.iso", source.len() as u64)
+    );
+    assert_eq!(disk.read(media + offset, source.len()), source);
+}
+
+#[test]
+fn refuses_a_whole_disk_install_it_cannot_promise() {
+    let (file, image) = inspected(Table::Gpt);
+    let source = fs::read(&file.0).unwrap();
+    let release = fixture_release(&source);
+    let chance = Chance {
+        serial: 1,
+        passphrase: String::new(),
+    };
+    let attempt = |disk: &Sparse, sector: u64, media: [u8; 16]| {
+        let before = disk.written();
+        let result = whole::write(
+            &image,
+            release,
+            disk,
+            sector,
+            LOADER_ID,
+            media,
+            b"MZ",
+            &chance,
+            &Progress::default(),
+        );
+        assert_eq!(disk.written(), before, "nothing may be written");
+        result
+    };
+    // Too little room before the installer for a system.
+    let (small, _) = windows_disk(20, 512);
+    assert!(matches!(
+        attempt(&small, 512, MEDIA_ID),
+        Err(WriteError::Layout(_))
+    ));
+    // Sectors Linux could not read the answers from.
+    let (large, _) = windows_disk(50, 4096);
+    assert!(matches!(
+        attempt(&large, 4096, MEDIA_ID),
+        Err(WriteError::Layout(_))
+    ));
+    // A partition that is not the one Windows reported.
+    let (disk, _) = windows_disk(50, 512);
+    assert!(matches!(
+        attempt(&disk, 512, [0x44; 16]),
+        Err(WriteError::Layout(_))
+    ));
+
+    // An image that is not what was published.
+    let wrong = Release {
+        name: "Fixture 1.0",
+        label: release.label,
+        made: release.made,
+        size: release.size,
+        digest: "0000000000000000000000000000000000000000000000000000000000000000",
+    };
+    assert!(matches!(
+        wrong.check(&image, &Progress::default()),
+        Err(WriteError::Damaged)
+    ));
+    let cancelled = Progress::default();
+    cancelled.cancel();
+    assert!(matches!(
+        release.check(&image, &cancelled),
+        Err(WriteError::Cancelled)
+    ));
+}
+
+#[test]
+fn knows_the_releases_it_was_tried_with() {
+    let made = b"2026120214424700";
+    let known = Release::of(Some("OMARCHY_202612"), made, 6_427_947_008).unwrap();
+    assert_eq!(known.name, "Omarchy 4.6.1");
+    // The same label on another image is not the same release.
+    assert!(Release::of(Some("OMARCHY_202612"), made, 6_427_947_009).is_none());
+    assert!(Release::of(Some("OMARCHY_202612"), b"2026120214424701", 6_427_947_008).is_none());
+    assert!(Release::of(None, made, 6_427_947_008).is_none());
+    assert!(Release::untried(Some("OMARCHY_202701")));
+    assert!(!Release::untried(Some("Ubuntu 24.04.1 LTS amd64")));
+    assert!(Release::tried().contains("Omarchy 4.6.1"));
+
+    // A serial number that reads the same in capitals and small letters.
+    for _ in 0..50 {
+        let chance = Chance::new().unwrap();
+        let serial = format!("{:08x}", chance.serial);
+        assert!(
+            serial.bytes().all(|digit| digit.is_ascii_digit()),
+            "{serial}"
+        );
+        assert_eq!(chance.passphrase.len(), 48);
+    }
 }
 
 /// Writes the small installer image these tests use to
@@ -830,10 +1479,72 @@ fn lab_copies_a_real_image() {
         &progress,
     )
     .unwrap_or_else(|err| panic!("{err}"));
-    let hex: String = boot::load_option(&partition, &loader)
+    let hex: String = boot::load_option(&partition, &boot::loader_path(&loader))
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
     println!("loader partition {partition:?}");
+    println!("boot entry {hex}");
+}
+
+/// Prepares a whole-disk install of a real image on a real disk or disk
+/// image whose partitions of Procmon's types already exist, then prints the
+/// boot entry that starts it:
+///
+/// `PROCMON_LAB_IMAGE=x.iso PROCMON_LAB_PROGRAM=procmon.efi PROCMON_LAB_DISK=disk.img cargo test lab_stages_a_whole_disk -- --ignored --nocapture`
+///
+/// Without `PROCMON_LAB_DISK` it only prints how large the two partitions
+/// have to be, in MiB.
+#[test]
+#[ignore = "needs an installer image and a prepared disk"]
+fn lab_stages_a_whole_disk() {
+    let path = std::env::var("PROCMON_LAB_IMAGE").expect("PROCMON_LAB_IMAGE");
+    let image = inspect(path.as_ref(), "BOOTX64.EFI").expect("a usable image");
+    let release = image
+        .release
+        .expect("a release Procmon installs over the whole disk");
+    let (loader, media) = image.store_sizes();
+    println!("{}: sizes {} {}", release.name, loader / MIB, media / MIB);
+    let Ok(target) = std::env::var("PROCMON_LAB_DISK") else {
+        return;
+    };
+    let progress = Progress::default();
+    release
+        .check(&image, &progress)
+        .expect("the published image");
+    let program = std::env::var("PROCMON_LAB_PROGRAM").expect("PROCMON_LAB_PROGRAM");
+    let program = fs::read(program).expect("the boot-time program");
+    let disk = File::options()
+        .read(true)
+        .write(true)
+        .open(&target)
+        .expect("the disk");
+    let entries = gpt::entries(&disk, 512).expect("a partition table");
+    let of_kind = |kind: &str| {
+        let kind = gpt::guid_bytes(kind);
+        entries
+            .iter()
+            .find(|entry| Some(entry.kind) == kind)
+            .unwrap_or_else(|| panic!("no partition of type {kind:?}"))
+            .id
+    };
+    let chance = Chance::new().expect("random bytes");
+    let partition = whole::write(
+        &image,
+        release,
+        &disk,
+        512,
+        of_kind(LOADER_TYPE),
+        of_kind(MEDIA_TYPE),
+        &program,
+        &chance,
+        &progress,
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
+    let hex: String = boot::load_option(&partition, boot::ERASER)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("file system serial {:08x}", chance.serial);
     println!("boot entry {hex}");
 }

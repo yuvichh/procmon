@@ -23,6 +23,9 @@ pub struct Installer {
     image: Option<Image>,
     targets: Vec<Target>,
     staged: Option<Staged>,
+    /// Secure Boot is on, which an install over the whole disk cannot
+    /// start under.
+    secure_boot: bool,
     space: Entity<InputState>,
     /// Reading the image or the disk layout.
     busy: bool,
@@ -37,6 +40,7 @@ impl Installer {
             image: None,
             targets: vec![],
             staged: None,
+            secure_boot: false,
             space: cx.new(|cx| InputState::new(window, cx).placeholder("GB")),
             busy: false,
             run: None,
@@ -91,11 +95,19 @@ impl Installer {
         self.message = result.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (staged, targets) = cx
-                .background_spawn(async { (installer::staged(), partitions::list()) })
+            let (staged, targets, secure_boot) = cx
+                .background_spawn(async {
+                    (
+                        installer::staged(),
+                        partitions::list(),
+                        // Asked again before anything is changed.
+                        installer::secure_boot().unwrap_or(false),
+                    )
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
+                this.secure_boot = secure_boot;
                 match (staged, targets) {
                     (Ok(staged), Ok(targets)) => {
                         this.staged = staged;
@@ -114,7 +126,19 @@ impl Installer {
 
     fn review(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
         let Some(image) = &self.image else { return };
-        let plan = match Plan::new(image, target, &self.space.read(cx).value()) {
+        let plan = Plan::new(image, target, &self.space.read(cx).value());
+        self.confirm(plan, window, cx);
+    }
+
+    /// Reviews an install over the whole of disk `disk`.
+    fn review_whole(&mut self, disk: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(image) = &self.image else { return };
+        let plan = Plan::whole_on(image, &self.targets, disk);
+        self.confirm(plan, window, cx);
+    }
+
+    fn confirm(&mut self, plan: Result<Plan, String>, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = match plan {
             Ok(plan) => plan,
             Err(reason) => {
                 self.message = reason;
@@ -128,10 +152,10 @@ impl Installer {
             let view = view.clone();
             dialog
                 .title(plan.summary())
-                .description("This changes the disk layout and adds a boot entry. Back up important files and keep your BitLocker recovery key before continuing.")
+                .description(plan.detail())
                 .button_props(
                     DialogButtonProps::default()
-                        .ok_text("Add installer")
+                        .ok_text(plan.action())
                         .ok_variant(ButtonVariant::Danger)
                         .show_cancel(true),
                 )
@@ -141,6 +165,40 @@ impl Installer {
                     true
                 })
         });
+    }
+
+    /// Asks once more, then restarts into an installer that erases `disk`.
+    fn confirm_erase(&mut self, staged: Staged, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let staged = staged.clone();
+            dialog
+                .title(format!("Restart and erase Disk {}?", staged.disk))
+                .description("The computer restarts and asks one last time. Press Y there, and Windows and every file on this disk are deleted for good, then the new system installs itself. Any other key starts Windows again, which may then ask for your BitLocker recovery key.")
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Restart")
+                        .ok_variant(ButtonVariant::Danger)
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    let staged = staged.clone();
+                    view.update(cx, |this, cx| this.restart_into(staged, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    fn restart_into(&mut self, staged: Staged, cx: &mut Context<Self>) {
+        self.change(
+            move || {
+                staged.arm()?;
+                installer::restart()?;
+                Ok("Restarting…".into())
+            },
+            cx,
+        )
     }
 
     fn start(&mut self, plan: Plan, cx: &mut Context<Self>) {
@@ -234,8 +292,12 @@ impl Installer {
             Stage::Copying => format!("Copying the installer · {amount}"),
             Stage::Checking => format!("Checking the copy · {amount}"),
             Stage::Registering => "Adding the boot entry…".to_string(),
+            Stage::Verifying => format!("Checking the image · {amount}"),
         };
-        let copying = matches!(progress.stage(), Stage::Copying | Stage::Checking);
+        let copying = matches!(
+            progress.stage(),
+            Stage::Copying | Stage::Checking | Stage::Verifying
+        );
         let mut row = h_flex()
             .gap_3()
             .child(div().flex_1().text_sm().child(status));
@@ -315,32 +377,42 @@ impl Render for Installer {
         if let Some((progress, _)) = &self.run {
             card = card.child(self.render_progress(progress, cx));
         } else if let Some(staged) = self.staged.clone() {
-            card = card.child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(div().flex_1().text_sm().child(format!(
-                        "An installer is on Disk {} ({}).",
-                        staged.disk,
-                        Bytes(staged.bytes).decimal()
-                    )))
-                    .child(
+            let size = Bytes(staged.bytes).decimal();
+            let (found, restart) =
+                if staged.whole {
+                    (
+                        format!(
+                            "An installer is on Disk {0} ({size}). Starting it erases Disk {0}.",
+                            staged.disk
+                        ),
+                        Button::new("installer-restart")
+                            .label("Restart and erase…")
+                            .small()
+                            .danger()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.idle() {
+                                    this.confirm_erase(staged.clone(), window, cx)
+                                }
+                            })),
+                    )
+                } else {
+                    (
+                        format!("An installer is on Disk {} ({size}).", staged.disk),
                         Button::new("installer-restart")
                             .label("Restart into the installer")
                             .small()
                             .primary()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let staged = staged.clone();
-                                this.change(
-                                    move || {
-                                        staged.arm()?;
-                                        installer::restart()?;
-                                        Ok("Restarting…".into())
-                                    },
-                                    cx,
-                                )
+                                this.restart_into(staged.clone(), cx)
                             })),
                     )
+                };
+            card = card.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().flex_1().text_sm().child(found))
+                    .child(restart)
                     .child(
                         Button::new("installer-remove")
                             .label("Remove installer…")
@@ -354,6 +426,56 @@ impl Render for Installer {
                     ),
             );
         } else if let Some(image) = &self.image
+            && let Some(release) = image.release
+            && idle
+        {
+            // This image installs over a whole disk, not beside Windows.
+            card = card.child(div().text_sm().child(format!(
+                "{} takes a whole disk: Windows and everything else on it is erased. The disk is encrypted, and you choose its password when the new system first starts.",
+                release.name
+            )));
+            if self.secure_boot {
+                card = card.child(div().text_sm().child(installer::SECURE_BOOT));
+            }
+            let mut disks: Vec<(u32, &str)> = self
+                .targets
+                .iter()
+                .map(|target| (target.disk, target.name.as_str()))
+                .collect();
+            disks.dedup_by_key(|(disk, _)| *disk);
+            for (disk, name) in disks.iter().copied() {
+                let plan = Plan::whole_on(image, &self.targets, disk);
+                let mut row = h_flex().gap_2().flex_wrap();
+                row = match &plan {
+                    Ok(_) => row.child(div().flex_1().child(format!("Disk {disk} · {name}"))),
+                    Err(reason) => row.child(
+                        div()
+                            .flex_1()
+                            .child(format!("Disk {disk} · {name} · {reason}")),
+                    ),
+                };
+                if plan.is_ok() && !self.secure_boot {
+                    row = row.child(
+                        Button::new(("installer-erase", disk as usize))
+                            .label("Erase disk and install…")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.review_whole(disk, window, cx)
+                            })),
+                    );
+                }
+                card = card.child(row);
+            }
+            if self.targets.is_empty() && self.message.is_empty() {
+                card = card.child(
+                    div()
+                        .text_sm()
+                        .child("No writable GPT disk has shrinkable NTFS or unallocated space."),
+                );
+            }
+        } else if let Some(image) = &self.image
+            && image.installs_beside()
             && idle
         {
             if !self.targets.is_empty() {

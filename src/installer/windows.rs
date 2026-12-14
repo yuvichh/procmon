@@ -22,9 +22,10 @@ use windows_sys::Win32::System::WindowsProgramming::{
     GetFirmwareEnvironmentVariableExW, SetFirmwareEnvironmentVariableExW,
 };
 
-use super::copy::{Progress, Stage};
+use super::copy::{Blocks as _, Progress, Stage};
 use super::plan::Plan;
-use super::{WriteError, boot, gpt};
+use super::whole::{self, Chance, Release};
+use super::{WriteError, boot, fat, gpt};
 use crate::storage::partitions::SCRIPT;
 use crate::windows_shell;
 
@@ -56,24 +57,71 @@ struct Made {
     media: String,
 }
 
+/// Procmon's boot-time program, built for the firmware of a PC.
+#[cfg(target_arch = "x86_64")]
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/procmon.efi"));
+#[cfg(not(target_arch = "x86_64"))]
+const PROGRAM: &[u8] = &[];
+
+/// Whether the firmware only starts programs signed for Secure Boot, which
+/// Procmon's boot-time program is not.
+pub fn secure_boot() -> Result<bool, String> {
+    enable_firmware_access()?;
+    Ok(variable("SecureBoot")?.is_some_and(|state| state.first() == Some(&1)))
+}
+
 impl Plan {
-    /// Makes room, copies the installer and registers it to start on the
-    /// next restart. On any failure the installer partitions are removed
-    /// again; space already freed stays unallocated.
+    /// Makes room, copies the installer and registers it. Beside Windows it
+    /// starts on the next restart; an install over the whole disk waits
+    /// until it is asked for. On any failure the installer partitions are
+    /// removed again; space already freed stays unallocated.
     pub fn apply(&self, progress: &Progress) -> Result<String, String> {
         progress.begin(Stage::Preparing, 0);
-        let (loader_bytes, media_bytes) = self.image.partition_sizes();
+        let Some(release) = self.release() else {
+            let (loader, media) = self.image.partition_sizes();
+            let made = self.stage(loader, media, "")?;
+            self.undoing(self.fill(&made, progress))?;
+            return Ok("The installer is ready and starts on the next restart. In the installer, use the unallocated space on this disk. Do not let it erase the whole disk: that removes Windows.".into());
+        };
+        if PROGRAM.is_empty() {
+            return Err("Erasing a whole disk is only built for x86-64 PCs.".into());
+        }
+        if secure_boot()? {
+            return Err(SECURE_BOOT.into());
+        }
+        // Before anything on the disk changes.
+        release
+            .check(&self.image, progress)
+            .map_err(|err| err.to_string())?;
+        progress.begin(Stage::Preparing, 0);
+        let (loader, media) = self.image.store_sizes();
+        let made = self.stage(loader, media, "end")?;
+        self.undoing(self.fill_whole(&made, release, progress))?;
+        Ok(format!(
+            "The installer is ready. Nothing has been erased. When your files are backed up, restart into it to erase Disk {} and install {}.",
+            made.disk, release.name
+        ))
+    }
+
+    /// Has Windows make room and the two partitions, sized as given and
+    /// placed at the start or the "end" of the free space.
+    fn stage(&self, loader: u64, media: u64, place: &str) -> Result<Made, String> {
         let mut values = self.target.identity();
         values.extend([
             ("PROCMON_OPERATION", "stage".to_string()),
             ("PROCMON_BYTES", self.bytes().to_string()),
-            ("PROCMON_LOADER_BYTES", loader_bytes.to_string()),
-            ("PROCMON_MEDIA_BYTES", media_bytes.to_string()),
+            ("PROCMON_LOADER_BYTES", loader.to_string()),
+            ("PROCMON_MEDIA_BYTES", media.to_string()),
+            ("PROCMON_PLACE", place.to_string()),
         ]);
         let json = windows_shell::run(SCRIPT, &values)?;
-        let made: Made = serde_json::from_str(&json)
-            .map_err(|err| format!("Couldn't read what Windows created: {err}"))?;
-        self.fill(&made, progress).map_err(|err| {
+        serde_json::from_str(&json)
+            .map_err(|err| format!("Couldn't read what Windows created: {err}"))
+    }
+
+    /// Removes the installer partitions again when filling them failed.
+    fn undoing(&self, filled: Result<(), String>) -> Result<(), String> {
+        filled.map_err(|err| {
             let undone = match remove() {
                 Ok(_) => "The installer was removed again.".to_string(),
                 Err(detail) => format!("Removing the installer also failed: {detail}"),
@@ -87,21 +135,17 @@ impl Plan {
                 String::new()
             };
             format!("{err} {undone}{freed}")
-        })?;
-        Ok("The installer is ready and starts on the next restart. In the installer, use the unallocated space on this disk. Do not let it erase the whole disk: that removes Windows.".into())
+        })
     }
 
     fn fill(&self, made: &Made, progress: &Progress) -> Result<(), String> {
         let disk = open_disk(made.disk)?;
-        let id = |text: &str| {
-            gpt::guid_bytes(text).ok_or("Windows reported an unreadable partition identifier.")
-        };
         let partition = super::write(
             &self.image,
             &disk,
             made.sector.max(512),
-            id(&made.loader)?,
-            id(&made.media)?,
+            made.id(&made.loader)?,
+            made.id(&made.media)?,
             progress,
         )
         .map_err(|err| err.to_string())?;
@@ -110,10 +154,61 @@ impl Plan {
             return Err(WriteError::Cancelled.to_string());
         }
         progress.begin(Stage::Registering, 0);
-        register(&partition, loader())
+        register(&partition, &boot::loader_path(loader()), true)
             .map_err(|err| format!("The firmware refused the boot entry: {err}."))
     }
+
+    /// As [`Self::fill`], for an install over the whole disk. The boot
+    /// entry is added but not chosen: only the person can ask for the
+    /// restart that erases the disk.
+    fn fill_whole(
+        &self,
+        made: &Made,
+        release: &Release,
+        progress: &Progress,
+    ) -> Result<(), String> {
+        let partition = self.write_whole(made, release, progress)?;
+        if progress.is_cancelled() {
+            return Err(WriteError::Cancelled.to_string());
+        }
+        progress.begin(Stage::Registering, 0);
+        register(&partition, boot::ERASER, false)
+            .map_err(|err| format!("The firmware refused the boot entry: {err}."))
+    }
+
+    /// Fills the two partitions for an install over the whole disk.
+    fn write_whole(
+        &self,
+        made: &Made,
+        release: &Release,
+        progress: &Progress,
+    ) -> Result<boot::Partition, String> {
+        let disk = open_disk(made.disk)?;
+        let chance = Chance::new().map_err(|err| format!("No random numbers: {err}."))?;
+        whole::write(
+            &self.image,
+            release,
+            &disk,
+            made.sector.max(512),
+            made.id(&made.loader)?,
+            made.id(&made.media)?,
+            PROGRAM,
+            &chance,
+            progress,
+        )
+        .map_err(|err| err.to_string())
+    }
 }
+
+impl Made {
+    fn id(&self, text: &str) -> Result<[u8; 16], String> {
+        gpt::guid_bytes(text)
+            .ok_or_else(|| "Windows reported an unreadable partition identifier.".to_owned())
+    }
+}
+
+/// What to do about Secure Boot, which Procmon cannot turn off.
+pub const SECURE_BOOT: &str = "Secure Boot is on, and neither Procmon's boot-time program nor this installer is signed for it. Turn Secure Boot off in the firmware settings, then try again.";
 
 /// An installer Procmon put on a disk earlier.
 #[derive(Clone, Deserialize)]
@@ -123,14 +218,22 @@ pub struct Staged {
     pub bytes: u64,
     pub disk: u32,
     sector: u64,
+    /// Starting it erases the disk: it was put there for an install over
+    /// the whole disk.
+    #[serde(skip)]
+    pub whole: bool,
 }
 
 /// The installer on this computer's disks, if there is one.
 pub fn staged() -> Result<Option<Staged>, String> {
     let json = windows_shell::run(SCRIPT, &[("PROCMON_OPERATION", "staged".into())])?;
-    let found: Staged = serde_json::from_str(&json)
+    let mut found: Staged = serde_json::from_str(&json)
         .map_err(|err| format!("Couldn't read the Windows disk layout: {err}"))?;
-    Ok((found.count > 0).then_some(found))
+    if found.count == 0 {
+        return Ok(None);
+    }
+    found.whole = found.loader()?.1;
+    Ok(Some(found))
 }
 
 /// The raw disk, shared with Windows, which keeps its own volumes open.
@@ -143,11 +246,13 @@ fn open_disk(number: u32) -> Result<File, String> {
         .map_err(|err| WriteError::Disk(err).to_string())
 }
 
+/// Loader partitions larger than this are not read to see what they hold.
+const LOADER_LIMIT: u64 = 64 * 1024 * 1024;
+
 impl Staged {
-    /// Asks the firmware to start this installer on the next restart. The
-    /// entry is rebuilt from the disk, so it is right even if partitions
-    /// were added or removed since the installer was copied.
-    pub fn arm(&self) -> Result<(), String> {
+    /// The loader partition as the disk's table has it now, and whether
+    /// Procmon's boot-time program is on it.
+    fn loader(&self) -> Result<(boot::Partition, bool), String> {
         let disk = open_disk(self.disk)?;
         let sector = self.sector.max(512);
         let kind = gpt::guid_bytes(super::LOADER_TYPE);
@@ -156,13 +261,38 @@ impl Staged {
             .into_iter()
             .find(|entry| Some(entry.kind) == kind)
             .ok_or("The installer's loader partition is missing.")?;
+        let length = entry.sectors() * sector;
+        let mut whole = false;
+        if length <= LOADER_LIMIT {
+            let mut contents = vec![0u8; length as usize];
+            disk.read_at(entry.first * sector, &mut contents)
+                .map_err(|err| WriteError::Disk(err).to_string())?;
+            whole = fat::Volume::open(&contents[..])
+                .is_some_and(|volume| volume.has_file(&contents[..], whole::PROGRAM));
+        }
         let partition = boot::Partition {
             number: entry.number,
             start: entry.first,
             sectors: entry.sectors(),
             id: entry.id,
         };
-        register(&partition, loader())
+        Ok((partition, whole))
+    }
+
+    /// Asks the firmware to start this installer on the next restart. The
+    /// entry is rebuilt from the disk, so it is right even if partitions
+    /// were added or removed since the installer was copied.
+    pub fn arm(&self) -> Result<(), String> {
+        let (partition, whole) = self.loader()?;
+        if whole && secure_boot()? {
+            return Err(SECURE_BOOT.into());
+        }
+        let path = if whole {
+            boot::ERASER.to_owned()
+        } else {
+            boot::loader_path(loader())
+        };
+        register(&partition, &path, true)
             .map_err(|err| format!("The firmware refused the boot entry: {err}."))
     }
 }
@@ -311,18 +441,25 @@ fn slots() -> Result<(Option<u16>, Option<u16>), String> {
     Ok((None, free))
 }
 
-/// Adds the boot entry, last in the boot order so Windows stays the default,
-/// and asks the firmware to use it for the next start only.
-fn register(partition: &boot::Partition, loader: &str) -> Result<(), String> {
+/// Adds the boot entry for the program at `path`, last in the boot order
+/// so Windows stays the default. With `next` the firmware is asked to use
+/// it for the next start only; without, a choice made earlier is withdrawn.
+fn register(partition: &boot::Partition, path: &str, next: bool) -> Result<(), String> {
     enable_firmware_access()?;
     let (ours, free) = slots()?;
     let slot = ours
         .or(free)
         .ok_or("there is no room for another boot entry")?;
-    set_variable(&slot_name(slot), &boot::load_option(partition, loader))?;
+    set_variable(&slot_name(slot), &boot::load_option(partition, path))?;
     let order = variable("BootOrder")?.unwrap_or_default();
     set_variable("BootOrder", &boot::order_with(&order, slot))?;
-    set_variable("BootNext", &slot.to_le_bytes())
+    if next {
+        set_variable("BootNext", &slot.to_le_bytes())
+    } else if variable("BootNext")?.as_deref() == Some(&slot.to_le_bytes()[..]) {
+        set_variable("BootNext", &[])
+    } else {
+        Ok(())
+    }
 }
 
 fn unregister() -> Result<(), String> {
@@ -388,6 +525,149 @@ mod tests {
         assert_eq!(variable("BootNext").unwrap(), None);
     }
 
+    /// An install over the whole disk, up to the restart: shrink the
+    /// disposable disk's volume, put `PROCMON_LAB_IMAGE` and everything
+    /// that goes with it at the end, and read it all back.
+    #[test]
+    #[ignore = "repartitions the disk numbered PROCMON_LAB_DISK_NUMBER"]
+    fn lab_stages_a_whole_disk_install() {
+        use sha2::{Digest as _, Sha256};
+        let number: u32 = std::env::var("PROCMON_LAB_DISK_NUMBER")
+            .expect("PROCMON_LAB_DISK_NUMBER")
+            .parse()
+            .expect("a disk number");
+        let path = std::env::var("PROCMON_LAB_IMAGE").expect("PROCMON_LAB_IMAGE");
+        let image = crate::installer::inspect(path.as_ref(), loader()).expect("a usable image");
+        // The fixture stands in for a release: one that is what it says.
+        let contents = std::fs::read(&path).expect("the image");
+        let digest: String = Sha256::digest(&contents)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let release: &'static Release = Box::leak(Box::new(Release {
+            name: "Fixture 1.0",
+            label: "Test Installer",
+            made: "2026120214424700",
+            size: contents.len() as u64,
+            digest: Box::leak(digest.into_boxed_str()),
+        }));
+        let target = crate::storage::partitions::list()
+            .expect("the disk layout")
+            .into_iter()
+            .find(|target| target.disk == number && target.is_volume())
+            .expect("a volume to shrink on the test disk");
+        // A file-backed disk is no NVMe drive, which is all that stands
+        // between it and a real plan.
+        assert!(target.whole_disk().is_err());
+        assert_eq!(
+            target.volumes().len(),
+            2,
+            "one volume: {}",
+            target.volumes()
+        );
+        let volume = target
+            .identity()
+            .into_iter()
+            .find(|(name, _)| *name == "PROCMON_PART_GUID")
+            .and_then(|(_, id)| gpt::guid_bytes(&id))
+            .expect("the volume's identifier");
+        let plan = Plan::over(&image, &target, release);
+        let progress = Progress::default();
+        release
+            .check(&image, &progress)
+            .expect("the published image");
+        let (loader_bytes, media_bytes) = image.store_sizes();
+        let made = plan
+            .stage(loader_bytes, media_bytes, "end")
+            .expect("the installer's partitions");
+        let partition = plan
+            .write_whole(&made, release, &progress)
+            .unwrap_or_else(|reason| panic!("{reason}"));
+
+        let found = staged().unwrap().expect("the installer is on the disk");
+        assert!(found.whole, "an installer that erases the disk");
+        assert_eq!(
+            (found.disk, found.bytes),
+            (number, loader_bytes + media_bytes)
+        );
+        let (again, whole) = found.loader().expect("the loader partition");
+        assert_eq!((again, whole), (partition, true));
+
+        // What the firmware and the installer will read from the loader
+        // partition, through the raw disk.
+        let disk = open_disk(number).expect("the disk");
+        let sector = made.sector.max(512);
+        let mut loader_image = vec![0u8; (partition.sectors * sector) as usize];
+        disk.read_at(partition.start * sector, &mut loader_image)
+            .expect("the loader partition");
+        let fat = fat::Volume::open(&loader_image[..]).expect("a FAT file system");
+        let read = |path: &[&str]| {
+            fat.file(&loader_image[..], path)
+                .unwrap_or_else(|| panic!("{path:?} is missing"))
+        };
+        assert_eq!(read(whole::PROGRAM), PROGRAM);
+        assert!(PROGRAM.starts_with(b"MZ") && PROGRAM.len() > 4096);
+        let list = read(whole::LIST);
+        let named = super::super::erase::Plan::parse(&list).expect("a list");
+        assert!(named.names(&volume), "the volume is to be removed");
+        assert!(!named.names(&partition.id), "the loader is not");
+        let table = gpt::read(&disk, sector).expect("the partition table");
+        assert_eq!(named.disk, table.disk);
+        assert_eq!(list.len(), 36 + (table.entries.len() - 2) * 16);
+        let answers: serde_json::Value =
+            serde_json::from_slice(&read(&["user_configuration.json"])).expect("the answers");
+        let space = &answers["omarchy_install"]["free_space_plan"];
+        assert_eq!(space["disk"], whole::DISK);
+        assert_eq!(space["root_end_b"], partition.start * sector);
+        assert_eq!(read(&["defer-provisioning"]), b"");
+        // The installer partition comes right after, to the end of what
+        // the volume gave up.
+        let media = table
+            .entries
+            .iter()
+            .find(|entry| Some(entry.kind) == gpt::guid_bytes(crate::installer::MEDIA_TYPE))
+            .expect("the installer partition");
+        assert_eq!(media.first, partition.start + partition.sectors);
+        let mut head = vec![0u8; 512];
+        disk.read_at(media.first * sector, &mut head)
+            .expect("the installer partition");
+        assert_eq!(&head[3..11], b"EXFAT   ");
+        drop(disk);
+
+        // Where the firmware can be asked: the entry is there but not
+        // chosen until the restart is asked for.
+        if is_uefi() && secure_boot() == Ok(false) {
+            register(&partition, boot::ERASER, false).expect("the boot entry");
+            let slot = slots().unwrap().0.expect("a boot entry");
+            assert_eq!(
+                variable(&slot_name(slot)).unwrap().unwrap(),
+                boot::load_option(&partition, boot::ERASER)
+            );
+            assert_eq!(variable("BootNext").unwrap(), None);
+            found.arm().expect("choosing it");
+            assert_eq!(
+                variable("BootNext").unwrap().unwrap(),
+                slot.to_le_bytes().to_vec()
+            );
+            assert_eq!(
+                variable(&slot_name(slot)).unwrap().unwrap(),
+                boot::load_option(&partition, boot::ERASER)
+            );
+        } else {
+            eprintln!(
+                "no boot entry: UEFI {}, Secure Boot {:?}",
+                is_uefi(),
+                secure_boot()
+            );
+        }
+        remove().expect("removal");
+        assert!(staged().unwrap().is_none());
+        if is_uefi() {
+            assert_eq!(slots().unwrap().0, None);
+            assert_eq!(variable("BootNext").unwrap(), None);
+        }
+    }
+
     /// Adds and removes a real boot entry. Needs UEFI firmware and an
     /// elevated process: `cargo test -- --ignored firmware`.
     #[test]
@@ -407,12 +687,13 @@ mod tests {
             sectors: 4096,
             id: [7; 16],
         };
-        register(&partition, loader()).expect("register");
+        let path = boot::loader_path(loader());
+        register(&partition, &path, true).expect("register");
         let (slot, _) = slots().expect("slots");
         let slot = slot.expect("the entry exists");
         assert_eq!(
             variable(&slot_name(slot)).unwrap().unwrap(),
-            boot::load_option(&partition, loader())
+            boot::load_option(&partition, &path)
         );
         assert_eq!(
             variable("BootOrder").unwrap().unwrap(),
@@ -422,6 +703,14 @@ mod tests {
             variable("BootNext").unwrap().unwrap(),
             slot.to_le_bytes().to_vec()
         );
+        // The entry for a whole-disk install is kept but not chosen.
+        register(&partition, boot::ERASER, false).expect("register without choosing");
+        assert_eq!(slots().unwrap().0, Some(slot));
+        assert_eq!(
+            variable(&slot_name(slot)).unwrap().unwrap(),
+            boot::load_option(&partition, boot::ERASER)
+        );
+        assert_eq!(variable("BootNext").unwrap(), None);
         unregister().expect("unregister");
         assert_eq!(slots().unwrap().0, None);
         assert_eq!(variable("BootNext").unwrap(), None);
