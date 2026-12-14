@@ -8,8 +8,8 @@
 #   remove   deletes the installer's partitions and its boot entry, then
 #            grows the system into the space when the system comes right
 #            before it on the disk. Needs root. A locked disk's password is
-#            read from standard input, or asked for when that is a terminal.
-#            Prints "<bytes removed> <bytes the system grew by>".
+#            read from standard input, after asking for it when that is a
+#            terminal. Prints "<bytes removed> <bytes the system grew by>".
 #
 # Sizes and places are in 512-byte units, as the kernel reports them.
 set -eu
@@ -115,8 +115,16 @@ done
 # The password is checked before anything changes, so that a wrong one
 # cannot leave the job half done.
 password=""
-if [ "$grows" = grows ] && [ -n "$mapping" ] && [ ! -t 0 ]; then
-    IFS= read -r password || true
+if [ "$grows" = grows ] && [ -n "$mapping" ]; then
+    if [ -t 0 ]; then
+        printf 'Password this disk is unlocked with: ' >&2
+        stty -echo 2> /dev/null || true
+        IFS= read -r password || true
+        stty echo 2> /dev/null || true
+        echo >&2
+    else
+        IFS= read -r password || true
+    fi
     printf '%s\n' "$password" | cryptsetup open --test-passphrase "/dev/$part" > /dev/null 2>&1 ||
         fail "That is not this disk's password. Nothing was changed."
 fi
@@ -150,11 +158,8 @@ if [ "$grows" = grows ]; then
     [ "$(number "$part" size)" = $((limit - start)) ] ||
         fail "The installer is deleted, but the system's partition could not be grown. The space is unallocated."
     if [ -n "$mapping" ]; then
-        if [ -t 0 ]; then
-            cryptsetup resize "$mapping"
-        else
-            printf '%s\n' "$password" | cryptsetup resize "$mapping"
-        fi || fail "The installer is deleted and the system's partition has grown. Unlocking it to grow the file system failed: restart, then run: btrfs filesystem resize max /"
+        printf '%s\n' "$password" | cryptsetup resize "$mapping" > /dev/null 2>&1 ||
+            fail "The installer is deleted and the system's partition has grown. Unlocking it to grow the file system failed: restart, then run: btrfs filesystem resize max /"
     fi
     btrfs filesystem resize max / > /dev/null ||
         fail "The installer is deleted and the system's partition has grown, but its file system did not: run: btrfs filesystem resize max /"

@@ -84,10 +84,13 @@ const TERMINAL: &str = "In a terminal, `sudo procmon --remove-installer` does th
 /// itself, on a terminal.
 #[cfg(target_os = "linux")]
 fn run(mut command: Command, password: Option<&str>) -> Result<String, String> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if password.is_some() {
-        command.stdin(Stdio::piped());
-    }
+    command.stdout(Stdio::piped());
+    match password {
+        // From the app: the password goes in and what went wrong comes back.
+        Some(_) => command.stdin(Stdio::piped()).stderr(Stdio::piped()),
+        // On a terminal the script asks and complains there itself.
+        None => command.stdin(Stdio::inherit()).stderr(Stdio::inherit()),
+    };
     let mut child = command
         .spawn()
         .map_err(|err| format!("Couldn't ask for administrator rights: {err}. {TERMINAL}"))?;
@@ -142,10 +145,7 @@ pub fn remove_from_terminal() -> i32 {
         found.disk,
         Bytes(found.bytes).decimal()
     );
-    let mut command = script("remove");
-    // The script asks for the disk's password itself.
-    command.stdin(Stdio::inherit());
-    match run(command, None) {
+    match run(script("remove"), None) {
         Ok(done) => {
             println!("{done}");
             0
