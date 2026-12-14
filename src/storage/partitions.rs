@@ -12,6 +12,20 @@ pub struct Target {
     offset: u64,
     original: u64,
     max: u64,
+    /// Where the volume or the unallocated space ends, in bytes from the
+    /// start of the disk. 0 when Windows did not say.
+    #[serde(default)]
+    end: u64,
+    /// How the disk is connected ("NVMe"), its sector size, the NVMe drives
+    /// Windows sees in this computer, and the drive letters on the disk.
+    #[serde(default)]
+    bus: String,
+    #[serde(default)]
+    sector: u64,
+    #[serde(default)]
+    nvme: u32,
+    #[serde(default)]
+    letters: String,
 }
 
 impl Target {
@@ -39,6 +53,51 @@ impl Target {
     /// Bytes that can be freed from the volume, or that are already free.
     pub fn max_bytes(&self) -> u64 {
         self.max
+    }
+
+    /// Where the volume or the unallocated space ends on the disk.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// The volumes on this disk: "C: and D:". Empty when it has none.
+    pub fn volumes(&self) -> String {
+        let letters: Vec<String> = self.letters.chars().map(|c| format!("{c}:")).collect();
+        match letters.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => letters.concat(),
+        }
+    }
+
+    /// Why a system cannot be installed over this whole disk without a USB
+    /// drive, if it cannot. The installer is told the disk's name in Linux,
+    /// which is only certain for a computer's one NVMe drive.
+    pub fn whole_disk(&self) -> Result<(), String> {
+        let disk = self.disk;
+        if self.bus != "NVMe" {
+            let found = match self.bus.as_str() {
+                "" => String::new(),
+                // What Windows calls a drive behind Intel's storage driver.
+                "RAID" => format!(" Disk {disk} is in RAID mode."),
+                bus => format!(" Disk {disk} is connected through {bus}."),
+            };
+            return Err(format!(
+                "Erasing a whole disk works on an NVMe drive.{found}"
+            ));
+        }
+        if self.nvme != 1 {
+            return Err(
+                "This computer has more than one NVMe drive, and Linux may number them differently."
+                    .into(),
+            );
+        }
+        if self.sector != 512 {
+            return Err(format!(
+                "Disk {disk} has {}-byte sectors, which the installer's boot files cannot be read from.",
+                self.sector
+            ));
+        }
+        Ok(())
     }
 
     /// Whether this is a volume to shrink, rather than unallocated space.
@@ -137,5 +196,49 @@ mod tests {
             (&*t.guid, &*t.partition, t.offset, t.original),
             ("id", "", 0, 0)
         );
+    }
+
+    #[test]
+    fn only_erases_a_computers_one_nvme_drive() {
+        let target = |bus: &str, nvme: u32, sector: u64, letters: &str| -> Target {
+            serde_json::from_value(serde_json::json!({
+                "disk": 0, "guid": "id", "partition": "p", "offset": 0, "original": 0,
+                "name": "SSD", "volume": "C", "max": 0,
+                "bus": bus, "nvme": nvme, "sector": sector, "letters": letters,
+            }))
+            .unwrap()
+        };
+        assert!(target("NVMe", 1, 512, "C").whole_disk().is_ok());
+        assert!(
+            target("SATA", 1, 512, "C")
+                .whole_disk()
+                .unwrap_err()
+                .contains("SATA")
+        );
+        assert!(
+            target("RAID", 0, 512, "C")
+                .whole_disk()
+                .unwrap_err()
+                .contains("RAID mode")
+        );
+        assert!(
+            target("NVMe", 2, 512, "C")
+                .whole_disk()
+                .unwrap_err()
+                .contains("more than one")
+        );
+        assert!(
+            target("NVMe", 1, 4096, "C")
+                .whole_disk()
+                .unwrap_err()
+                .contains("4096")
+        );
+        // A layout read by an older script says nothing, which is a no.
+        let old: Target = serde_json::from_str(r#"{"disk":2,"guid":"id","partition":"","offset":0,"original":0,"name":"SSD","volume":"","max":1}"#).unwrap();
+        assert!(old.whole_disk().is_err());
+        assert_eq!(target("NVMe", 1, 512, "").volumes(), "");
+        assert_eq!(target("NVMe", 1, 512, "C").volumes(), "C:");
+        assert_eq!(target("NVMe", 1, 512, "CD").volumes(), "C: and D:");
+        assert_eq!(target("NVMe", 1, 512, "CDE").volumes(), "C:, D: and E:");
     }
 }
